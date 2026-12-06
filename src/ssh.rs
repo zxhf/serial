@@ -3,19 +3,83 @@ use anyhow::{Context, Result, anyhow, bail};
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::known_hosts;
 use russh::{ChannelMsg, Disconnect, MethodKind, cipher, kex, mac};
+use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::OpenFlags;
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+#[derive(Debug, Clone)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum SftpRequest {
+    List {
+        id: u64,
+        path: String,
+    },
+    Upload {
+        id: u64,
+        local: PathBuf,
+        remote_dir: String,
+        overwrite: bool,
+    },
+    Download {
+        id: u64,
+        remote: String,
+        local: PathBuf,
+        overwrite: bool,
+    },
+}
+impl SftpRequest {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::List { id, .. } | Self::Upload { id, .. } | Self::Download { id, .. } => *id,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SftpEvent {
+    Listed {
+        id: u64,
+        path: String,
+        entries: Vec<RemoteEntry>,
+    },
+    Progress {
+        id: u64,
+        transferred: u64,
+        total: u64,
+    },
+    Finished {
+        id: u64,
+        message: String,
+        uploaded: bool,
+    },
+    Failed {
+        id: u64,
+        message: String,
+    },
+}
 
 pub enum SshCommand {
     Write(Vec<u8>),
+    Sftp(SftpRequest),
     Close,
 }
 pub enum SshEvent {
     Connected,
     Received(Vec<u8>),
     Sent(usize),
+    Sftp(SftpEvent),
     Closed(Option<String>),
 }
 
@@ -98,6 +162,11 @@ impl SshConnection {
         self.tx
             .send(SshCommand::Write(data))
             .map_err(|_| anyhow!("SSH 会话已关闭"))
+    }
+    pub fn sftp(&self, request: SftpRequest) -> Result<()> {
+        self.tx
+            .send(SshCommand::Sftp(request))
+            .map_err(|_| anyhow!("SSH 会话已关闭，无法执行文件传输"))
     }
     pub fn close(&mut self) {
         let _ = self.tx.send(SshCommand::Close);
@@ -368,7 +437,10 @@ async fn run(
         );
     }
 
+    let session = Arc::new(tokio::sync::Mutex::new(session));
     let channel = session
+        .lock()
+        .await
         .channel_open_session()
         .await
         .context("SSH 认证已成功，但服务器拒绝打开会话通道")?;
@@ -390,9 +462,41 @@ async fn run(
                     channel.data_bytes(data.clone()).await?;
                     let _ = ev_tx.send(SshEvent::Sent(data.len()));
                 }
+                Some(SshCommand::Sftp(request)) => {
+                    let session = session.clone();
+                    let ev_tx = ev_tx.clone();
+                    tokio::spawn(async move {
+                        let id = request.id();
+                        let result: Result<()> = async {
+                            // A separate subsystem per operation keeps directory
+                            // listing and transfers independent of shell I/O.
+                            let sftp_channel = session
+                                .lock()
+                                .await
+                                .channel_open_session()
+                                .await
+                                .context("无法打开 SFTP 会话通道")?;
+                            sftp_channel
+                                .request_subsystem(true, "sftp")
+                                .await
+                                .context("服务器拒绝启动 SFTP 子系统；请确认 sshd 已启用 sftp")?;
+                            let sftp = SftpSession::new(sftp_channel.into_stream())
+                                .await
+                                .context("SFTP 初始化失败")?;
+                            handle_sftp(&sftp, request, &ev_tx).await
+                        }
+                        .await;
+                        if let Err(e) = result {
+                            let _ = ev_tx.send(SshEvent::Sftp(SftpEvent::Failed {
+                                id,
+                                message: format!("{e:#}"),
+                            }));
+                        }
+                    });
+                }
                 Some(SshCommand::Close) | None => {
                     let _ = channel.eof().await;
-                    let _ = session.disconnect(Disconnect::ByApplication, "用户断开", "zh-CN").await;
+                    let _ = session.lock().await.disconnect(Disconnect::ByApplication, "用户断开", "zh-CN").await;
                     let _ = ev_tx.send(SshEvent::Closed(None));
                     return Ok(());
                 }
@@ -413,6 +517,176 @@ async fn run(
     }
 }
 
+fn remote_join(dir: &str, name: &str) -> String {
+    if dir.is_empty() || dir == "." {
+        name.to_string()
+    } else if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+async fn handle_sftp(
+    sftp: &SftpSession,
+    request: SftpRequest,
+    ev_tx: &UnboundedSender<SshEvent>,
+) -> Result<()> {
+    match request {
+        SftpRequest::List { id, path } => {
+            let requested = if path.trim().is_empty() {
+                "."
+            } else {
+                path.trim()
+            };
+            let canonical = sftp
+                .canonicalize(requested)
+                .await
+                .with_context(|| format!("无法打开远程目录 {requested}"))?;
+            let read_dir = sftp
+                .read_dir(&canonical)
+                .await
+                .with_context(|| format!("无法读取远程目录 {canonical}"))?;
+            let mut entries = Vec::new();
+            for entry in read_dir {
+                let metadata = entry.metadata();
+                entries.push(RemoteEntry {
+                    name: entry.file_name(),
+                    path: entry.path(),
+                    is_dir: metadata.file_type().is_dir(),
+                    size: metadata.size.unwrap_or(0),
+                });
+            }
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            let _ = ev_tx.send(SshEvent::Sftp(SftpEvent::Listed {
+                id,
+                path: canonical,
+                entries,
+            }));
+        }
+        SftpRequest::Upload {
+            id,
+            local,
+            remote_dir,
+            overwrite,
+        } => {
+            let name = local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .context("请选择有效的本地文件")?;
+            let total = tokio::fs::metadata(&local)
+                .await
+                .with_context(|| format!("无法读取本地文件 {}", local.display()))?
+                .len();
+            let remote = remote_join(&remote_dir, &name);
+            if !overwrite && sftp.metadata(&remote).await.is_ok() {
+                bail!("远程文件已存在：{remote}；如确认覆盖，请勾选“覆盖已有文件”");
+            }
+            let mut input = tokio::fs::File::open(&local)
+                .await
+                .with_context(|| format!("无法打开本地文件 {}", local.display()))?;
+            let mut output = sftp
+                .open_with_flags(
+                    &remote,
+                    OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                )
+                .await
+                .with_context(|| format!("无法创建远程文件 {remote}"))?;
+            let mut buf = vec![0u8; 32 * 1024];
+            let mut transferred = 0u64;
+            let mut last_progress = Instant::now() - Duration::from_secs(1);
+            loop {
+                let n = input.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                output.write_all(&buf[..n]).await?;
+                transferred += n as u64;
+                if last_progress.elapsed() >= Duration::from_millis(80) || transferred == total {
+                    let _ = ev_tx.send(SshEvent::Sftp(SftpEvent::Progress {
+                        id,
+                        transferred,
+                        total,
+                    }));
+                    last_progress = Instant::now();
+                }
+            }
+            output.flush().await?;
+            output.shutdown().await?;
+            let _ = ev_tx.send(SshEvent::Sftp(SftpEvent::Finished {
+                id,
+                message: format!("已上传到 {remote}（{transferred} 字节）"),
+                uploaded: true,
+            }));
+        }
+        SftpRequest::Download {
+            id,
+            remote,
+            local,
+            overwrite,
+        } => {
+            let metadata = sftp
+                .metadata(&remote)
+                .await
+                .with_context(|| format!("无法读取远程文件 {remote}"))?;
+            if metadata.file_type().is_dir() {
+                bail!("{remote} 是目录，当前仅支持下载文件");
+            }
+            let total = metadata.size.unwrap_or(0);
+            if !overwrite && local.exists() {
+                bail!(
+                    "本地文件已存在：{}；如确认覆盖，请勾选“覆盖已有文件”",
+                    local.display()
+                );
+            }
+            if let Some(parent) = local.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let mut input = sftp
+                .open_with_flags(&remote, OpenFlags::READ)
+                .await
+                .with_context(|| format!("无法打开远程文件 {remote}"))?;
+            let mut output = tokio::fs::File::create(&local)
+                .await
+                .with_context(|| format!("无法创建本地文件 {}", local.display()))?;
+            let mut buf = vec![0u8; 32 * 1024];
+            let mut transferred = 0u64;
+            let mut last_progress = Instant::now() - Duration::from_secs(1);
+            loop {
+                let n = input.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                output.write_all(&buf[..n]).await?;
+                transferred += n as u64;
+                if last_progress.elapsed() >= Duration::from_millis(80) || transferred == total {
+                    let _ = ev_tx.send(SshEvent::Sftp(SftpEvent::Progress {
+                        id,
+                        transferred,
+                        total,
+                    }));
+                    last_progress = Instant::now();
+                }
+            }
+            output.flush().await?;
+            output.shutdown().await?;
+            let _ = ev_tx.send(SshEvent::Sftp(SftpEvent::Finished {
+                id,
+                message: format!("已下载到 {}（{transferred} 字节）", local.display()),
+                uploaded: false,
+            }));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +697,14 @@ mod tests {
         assert!(password_prompt("root's password:"));
         assert!(password_prompt("密码："));
         assert!(!password_prompt("Verification code:"));
+    }
+
+    #[test]
+    fn joins_remote_paths_with_posix_separators() {
+        assert_eq!(remote_join("/root", "a.txt"), "/root/a.txt");
+        assert_eq!(remote_join("/tmp/", "a.txt"), "/tmp/a.txt");
+        assert_eq!(remote_join(".", "a.txt"), "a.txt");
+        assert_eq!(remote_join("", "a.txt"), "a.txt");
     }
 
     #[test]

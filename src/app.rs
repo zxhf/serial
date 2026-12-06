@@ -10,13 +10,27 @@ use sscom_rs::config::{
 use sscom_rs::console_login::ConsoleLogin;
 use sscom_rs::protocol::{self, LineEnding, TextEncoding};
 use sscom_rs::serial::{PortInfo, SerialConnection, SerialEvent, list_ports};
-use sscom_rs::ssh::{SshConnection, SshEvent};
+use sscom_rs::ssh::{RemoteEntry, SftpEvent, SftpRequest, SshConnection, SshEvent};
 use sscom_rs::terminal::AnsiFilter;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::time::{Duration, Instant};
 
 const MAX_LOG: usize = 2_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainTab {
+    Serial,
+    Terminal,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SftpOp {
+    List,
+    Upload,
+    Download,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dir {
@@ -57,12 +71,32 @@ pub struct SerialApp {
     last_ports: Instant,
     saved_json: String,
     last_save: Instant,
+    tab: MainTab,
+    terminal_output: String,
+    terminal_filter: AnsiFilter,
+    terminal_decoder: encoding_rs::Decoder,
+    terminal_dirty: bool,
+    ssh_command: String,
+    ssh_history: Vec<String>,
+    history_index: Option<usize>,
+    history_draft: String,
+    sftp_path: String,
+    sftp_entries: Vec<RemoteEntry>,
+    sftp_selected: Option<usize>,
+    sftp_busy: bool,
+    sftp_message: String,
+    sftp_error: bool,
+    sftp_overwrite: bool,
+    sftp_next_id: u64,
+    sftp_ops: HashMap<u64, SftpOp>,
+    sftp_transfer: Option<(String, u64, u64)>,
 }
 
 impl SerialApp {
     pub fn new(s: AppSettings) -> Self {
         let saved_json = serde_json::to_string(&s).unwrap_or_default();
         let ssh_mode = s.connection_mode == ConnectionMode::Ssh;
+        let terminal_decoder = encoding_rs::UTF_8.new_decoder();
         let mut a = Self {
             s,
             ports: Vec::new(),
@@ -97,6 +131,29 @@ impl SerialApp {
             last_ports: Instant::now(),
             saved_json,
             last_save: Instant::now(),
+            tab: if ssh_mode {
+                MainTab::Terminal
+            } else {
+                MainTab::Serial
+            },
+            terminal_output: String::new(),
+            terminal_filter: AnsiFilter::default(),
+            terminal_decoder,
+            terminal_dirty: false,
+            ssh_command: String::new(),
+            ssh_history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
+            sftp_path: ".".into(),
+            sftp_entries: Vec::new(),
+            sftp_selected: None,
+            sftp_busy: false,
+            sftp_message: String::new(),
+            sftp_error: false,
+            sftp_overwrite: false,
+            sftp_next_id: 1,
+            sftp_ops: HashMap::new(),
+            sftp_transfer: None,
         };
         a.refresh_ports();
         a
@@ -107,6 +164,30 @@ impl SerialApp {
     }
     fn is_ssh(&self) -> bool {
         self.s.connection_mode == ConnectionMode::Ssh
+    }
+
+    fn select_tab(&mut self, tab: MainTab) {
+        if self.connecting {
+            return;
+        }
+        if self.serial.is_some() && tab != MainTab::Serial {
+            return;
+        }
+        if self.ssh.is_some() && tab == MainTab::Serial {
+            return;
+        }
+        self.tab = tab;
+        self.s.connection_mode = if tab == MainTab::Serial {
+            ConnectionMode::Serial
+        } else {
+            ConnectionMode::Ssh
+        };
+        if tab == MainTab::Terminal {
+            self.s.send_line_ending = LineEnding::Cr;
+        }
+        if tab == MainTab::Files && self.ssh.is_some() {
+            self.request_sftp_list();
+        }
     }
 
     fn refresh_ports(&mut self) {
@@ -191,6 +272,9 @@ impl SerialApp {
         self.connecting = false;
         self.timed = false;
         self.pending.clear();
+        self.sftp_ops.clear();
+        self.sftp_busy = false;
+        self.sftp_transfer = None;
         self.status(msg, err);
     }
 
@@ -255,10 +339,18 @@ impl SerialApp {
                         format!("SSH 已登录 {}@{}", self.s.ssh.username, self.s.ssh.host),
                         false,
                     );
+                    self.terminal_output.clear();
+                    self.terminal_filter = AnsiFilter::default();
+                    self.reset_ssh_decoder();
+                    self.terminal_dirty = true;
+                    self.sftp_path = ".".into();
+                    self.sftp_entries.clear();
+                    self.sftp_message = "打开“SSH 文件”页可浏览和传输文件".into();
+                    self.sftp_error = false;
                 }
                 SshEvent::Received(b) => {
                     self.rx += b.len() as u64;
-                    self.log(Dir::Rx, b, true);
+                    self.append_ssh_output(&b);
                 }
                 SshEvent::Sent(n) => {
                     self.tx += n as u64;
@@ -267,6 +359,7 @@ impl SerialApp {
                         self.log(Dir::Tx, b, false);
                     }
                 }
+                SshEvent::Sftp(event) => self.handle_sftp_event(event),
                 SshEvent::Closed(e) => {
                     closed = Some(e);
                     break;
@@ -288,6 +381,124 @@ impl SerialApp {
                 true,
             );
         }
+    }
+
+    fn reset_ssh_decoder(&mut self) {
+        self.terminal_decoder = match self.s.receive_encoding {
+            TextEncoding::Utf8 => encoding_rs::UTF_8.new_decoder(),
+            TextEncoding::Gbk => encoding_rs::GBK.new_decoder(),
+        };
+    }
+
+    fn append_ssh_output(&mut self, bytes: &[u8]) {
+        let filtered = self.terminal_filter.feed(bytes);
+        if filtered.is_empty() {
+            return;
+        }
+        let mut text = String::with_capacity(filtered.len() * 3 + 16);
+        let (result, _, _) = self
+            .terminal_decoder
+            .decode_to_string(&filtered, &mut text, false);
+        debug_assert_ne!(result, encoding_rs::CoderResult::OutputFull);
+        self.terminal_output.push_str(&text);
+        if self.terminal_output.len() > MAX_LOG {
+            let excess = self.terminal_output.len() - MAX_LOG;
+            let mut start = excess;
+            while start < self.terminal_output.len()
+                && !self.terminal_output.is_char_boundary(start)
+            {
+                start += 1;
+            }
+            self.terminal_output.drain(..start);
+        }
+        self.terminal_dirty = true;
+    }
+
+    fn handle_sftp_event(&mut self, event: SftpEvent) {
+        match event {
+            SftpEvent::Listed { id, path, entries } => {
+                self.sftp_ops.remove(&id);
+                self.sftp_busy = self.sftp_ops.values().any(|op| matches!(op, SftpOp::List));
+                self.sftp_path = path;
+                self.sftp_entries = entries;
+                self.sftp_selected = None;
+                self.sftp_message = format!(
+                    "目录已刷新：{}（{} 项）",
+                    self.sftp_path,
+                    self.sftp_entries.len()
+                );
+                self.sftp_error = false;
+            }
+            SftpEvent::Progress {
+                id,
+                transferred,
+                total,
+            } => {
+                let name = self
+                    .sftp_transfer
+                    .as_ref()
+                    .map(|(name, _, _)| name.clone())
+                    .unwrap_or_else(|| format!("传输 #{id}"));
+                self.sftp_transfer = Some((name, transferred, total));
+            }
+            SftpEvent::Finished {
+                id,
+                message,
+                uploaded,
+            } => {
+                self.sftp_ops.remove(&id);
+                self.sftp_busy = false;
+                self.sftp_transfer = None;
+                self.sftp_message = message;
+                self.sftp_error = false;
+                self.status(
+                    if uploaded {
+                        "文件上传完成"
+                    } else {
+                        "文件下载完成"
+                    },
+                    false,
+                );
+                if uploaded && self.tab == MainTab::Files {
+                    self.request_sftp_list();
+                }
+            }
+            SftpEvent::Failed { id, message } => {
+                self.sftp_ops.remove(&id);
+                self.sftp_busy = false;
+                self.sftp_transfer = None;
+                self.sftp_message = message;
+                self.sftp_error = true;
+            }
+        }
+    }
+
+    fn request_sftp_list(&mut self) {
+        if self.ssh.is_none() || self.connecting {
+            return;
+        }
+        let id = self.next_sftp_id();
+        self.sftp_ops.insert(id, SftpOp::List);
+        self.sftp_busy = true;
+        self.sftp_message = "正在读取远程目录…".into();
+        self.sftp_error = false;
+        if let Some(c) = self.ssh.as_ref()
+            && let Err(e) = c.sftp(SftpRequest::List {
+                id,
+                path: self.sftp_path.clone(),
+            })
+        {
+            self.sftp_ops.remove(&id);
+            self.sftp_busy = false;
+            self.sftp_error = true;
+            self.sftp_message = e.to_string();
+        }
+    }
+
+    fn next_sftp_id(&mut self) -> u64 {
+        let id = self.sftp_next_id;
+        self.sftp_next_id = self.sftp_next_id.wrapping_add(1);
+        id
     }
 
     fn log(&mut self, dir: Dir, bytes: Vec<u8>, ssh: bool) {
@@ -523,23 +734,28 @@ impl SerialApp {
 
     fn top(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("连接方式").strong());
-            ui.add_enabled_ui(!self.connected() && !self.connecting, |ui| {
-                ComboBox::from_id_salt("mode")
-                    .selected_text(self.s.connection_mode.label())
-                    .width(142.0)
-                    .show_ui(ui, |ui| {
-                        for m in [ConnectionMode::Serial, ConnectionMode::Ssh] {
-                            if ui
-                                .selectable_value(&mut self.s.connection_mode, m, m.label())
-                                .clicked()
-                                && m == ConnectionMode::Ssh
-                            {
-                                self.s.send_line_ending = LineEnding::Cr;
-                            }
-                        }
-                    });
-            });
+            for (tab, label) in [
+                (MainTab::Serial, "串口助手"),
+                (MainTab::Terminal, "SSH 终端"),
+                (MainTab::Files, "SSH 文件"),
+            ] {
+                let selected = self.tab == tab;
+                let enabled = !(self.connecting
+                    || self.serial.is_some() && tab != MainTab::Serial
+                    || self.ssh.is_some() && tab == MainTab::Serial);
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::selectable(
+                            selected,
+                            RichText::new(label).strong().size(15.0),
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.select_tab(tab);
+                }
+            }
             ui.separator();
             if self.is_ssh() {
                 self.ssh_panel(ui);
@@ -803,6 +1019,7 @@ impl SerialApp {
                 });
             if prev != self.s.receive_encoding {
                 self.dirty = true;
+                self.reset_ssh_decoder();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("保存日志").clicked() {
@@ -930,6 +1147,436 @@ impl SerialApp {
         );
         if r.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
             self.send_input();
+        }
+    }
+
+    fn send_ssh_line(&mut self) {
+        if self.connecting || self.ssh.is_none() {
+            self.status("请先连接并登录 SSH", true);
+            return;
+        }
+        let line = std::mem::take(&mut self.ssh_command);
+        if !line.is_empty() && self.ssh_history.last().map(String::as_str) != Some(line.as_str()) {
+            self.ssh_history.push(line.clone());
+            if self.ssh_history.len() > 200 {
+                self.ssh_history.remove(0);
+            }
+        }
+        self.history_index = None;
+        self.history_draft.clear();
+        let mut data = line.clone().into_bytes();
+        data.push(b'\r');
+        if self.send_bytes(data) {
+            self.status("命令已发送", false);
+        } else {
+            self.ssh_command = line;
+        }
+    }
+
+    fn ssh_control_byte(&mut self, byte: u8, name: &str) {
+        if self.ssh.is_some() && !self.connecting && self.send_bytes(vec![byte]) {
+            self.status(format!("已发送 {name}"), false);
+        }
+    }
+
+    fn ssh_terminal(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("SSH 终端");
+            ui.separator();
+            ui.label(
+                RichText::new("回车执行 · ↑/↓ 历史 · Tab 补全 · Ctrl+C 中断 · Ctrl+D EOF")
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("清屏").clicked() {
+                    self.terminal_output.clear();
+                    self.terminal_dirty = true;
+                }
+                if ui.button("保存输出").clicked() {
+                    self.save_terminal_log();
+                }
+            });
+        });
+        let output_height = ui.available_height() - 66.0;
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(12, 15, 18))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("ssh_terminal_scroll")
+                    .stick_to_bottom(self.s.auto_scroll)
+                    .auto_shrink([false, false])
+                    .max_height(output_height.max(100.0))
+                    .show(ui, |ui| {
+                        if self.terminal_output.is_empty() {
+                            ui.label(
+                                RichText::new(if self.ssh.is_some() {
+                                    "等待远程 shell 输出…"
+                                } else {
+                                    "连接后在这里直接输入 Linux 命令"
+                                })
+                                .color(Color32::from_rgb(104, 116, 126))
+                                .size(14.0),
+                            );
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.terminal_output)
+                                        .font(FontId::new(14.0, egui::FontFamily::Monospace))
+                                        .color(Color32::from_rgb(190, 235, 205)),
+                                )
+                                .selectable(true)
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        }
+                        ui.set_width(ui.available_width());
+                    });
+            });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("$").monospace().strong());
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.ssh_command)
+                    .desired_width(ui.available_width() - 96.0)
+                    .font(FontId::new(15.0, egui::FontFamily::Monospace))
+                    .hint_text("输入命令，回车执行；方向键调出历史"),
+            );
+            if response.clicked() {
+                response.request_focus();
+            }
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter {
+                self.send_ssh_line();
+                response.request_focus();
+            } else if response.has_focus() {
+                let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+                let tab = ui.input(|i| i.key_pressed(egui::Key::Tab));
+                let ctrl = ui.input(|i| i.modifiers.ctrl);
+                if up && !self.ssh_history.is_empty() {
+                    let next = match self.history_index {
+                        None => {
+                            self.history_draft = self.ssh_command.clone();
+                            self.ssh_history.len() - 1
+                        }
+                        Some(i) => i.saturating_sub(1),
+                    };
+                    self.history_index = Some(next);
+                    self.ssh_command = self.ssh_history[next].clone();
+                } else if down {
+                    if let Some(i) = self.history_index {
+                        if i + 1 < self.ssh_history.len() {
+                            let next = i + 1;
+                            self.history_index = Some(next);
+                            self.ssh_command = self.ssh_history[next].clone();
+                        } else {
+                            self.history_index = None;
+                            self.ssh_command = std::mem::take(&mut self.history_draft);
+                        }
+                    }
+                } else if tab {
+                    self.ssh_control_byte(9, "Tab");
+                    response.request_focus();
+                } else if ctrl && ui.input(|i| i.key_pressed(egui::Key::C)) {
+                    self.ssh_control_byte(3, "Ctrl+C");
+                } else if ctrl && ui.input(|i| i.key_pressed(egui::Key::D)) {
+                    self.ssh_control_byte(4, "Ctrl+D");
+                } else if ctrl && ui.input(|i| i.key_pressed(egui::Key::L)) {
+                    self.terminal_output.clear();
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.ssh.is_some() && !self.connecting,
+                    egui::Button::new("发送 ⏎").min_size(Vec2::new(76.0, 26.0)),
+                )
+                .clicked()
+            {
+                self.send_ssh_line();
+            }
+        });
+    }
+
+    fn request_sftp_upload(&mut self) {
+        if self.ssh.is_none() {
+            self.sftp_message = "请先连接 SSH".into();
+            self.sftp_error = true;
+            return;
+        }
+        if self.sftp_transfer.is_some() {
+            self.sftp_message = "已有文件传输正在进行，请等待完成".into();
+            self.sftp_error = true;
+            return;
+        }
+        let Some(local) = rfd::FileDialog::new()
+            .set_title("选择要上传的本地文件")
+            .pick_file()
+        else {
+            return;
+        };
+        let id = self.next_sftp_id();
+        let name = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| local.display().to_string());
+        let request = SftpRequest::Upload {
+            id,
+            local,
+            remote_dir: self.sftp_path.clone(),
+            overwrite: self.sftp_overwrite,
+        };
+        self.sftp_ops.insert(id, SftpOp::Upload);
+        self.sftp_transfer = Some((name, 0, 0));
+        self.sftp_message = "开始上传…".into();
+        self.sftp_error = false;
+        if let Err(e) = self.ssh.as_ref().expect("SSH checked").sftp(request) {
+            self.sftp_ops.remove(&id);
+            self.sftp_transfer = None;
+            self.sftp_error = true;
+            self.sftp_message = e.to_string();
+        }
+    }
+
+    fn request_sftp_download(&mut self) {
+        if self.sftp_transfer.is_some() {
+            self.sftp_message = "已有文件传输正在进行，请等待完成".into();
+            self.sftp_error = true;
+            return;
+        }
+        let Some(index) = self.sftp_selected else {
+            self.sftp_message = "请先在列表中选择一个文件".into();
+            self.sftp_error = true;
+            return;
+        };
+        let Some(entry) = self.sftp_entries.get(index).cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            self.sftp_message = "目录暂不支持整目录下载，请选择文件".into();
+            self.sftp_error = true;
+            return;
+        }
+        let Some(local) = rfd::FileDialog::new()
+            .set_title("选择下载文件的保存位置")
+            .set_file_name(&entry.name)
+            .save_file()
+        else {
+            return;
+        };
+        if !self.sftp_overwrite && local.exists() {
+            self.sftp_message = format!(
+                "本地文件已存在：{}；如确认覆盖，请勾选“覆盖已有文件”",
+                local.display()
+            );
+            self.sftp_error = true;
+            return;
+        }
+        let id = self.next_sftp_id();
+        let request = SftpRequest::Download {
+            id,
+            remote: entry.path,
+            local,
+            overwrite: self.sftp_overwrite,
+        };
+        self.sftp_ops.insert(id, SftpOp::Download);
+        self.sftp_transfer = Some((entry.name, 0, entry.size));
+        self.sftp_message = "开始下载…".into();
+        self.sftp_error = false;
+        if let Err(e) = self.ssh.as_ref().expect("SSH checked").sftp(request) {
+            self.sftp_ops.remove(&id);
+            self.sftp_transfer = None;
+            self.sftp_error = true;
+            self.sftp_message = e.to_string();
+        }
+    }
+
+    fn open_remote_dir(&mut self, path: String) {
+        self.sftp_path = path;
+        self.request_sftp_list();
+    }
+
+    fn remote_parent(path: &str) -> String {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return if path.starts_with('/') {
+                "/".into()
+            } else {
+                ".".into()
+            };
+        }
+        if trimmed == "." {
+            return ".".into();
+        }
+        match trimmed.rfind('/') {
+            Some(0) => "/".into(),
+            Some(index) => trimmed[..index].to_string(),
+            None => ".".into(),
+        }
+    }
+
+    fn format_file_size(size: u64) -> String {
+        const KIB: f64 = 1024.0;
+        let size_f = size as f64;
+        if size >= 1024 * 1024 * 1024 {
+            format!("{:.2} GiB", size_f / (KIB * KIB * KIB))
+        } else if size >= 1024 * 1024 {
+            format!("{:.2} MiB", size_f / (KIB * KIB))
+        } else if size >= 1024 {
+            format!("{:.1} KiB", size_f / KIB)
+        } else {
+            format!("{size} B")
+        }
+    }
+
+    fn ssh_files(&mut self, ui: &mut Ui) {
+        let connected = self.ssh.is_some() && !self.connecting;
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("SSH 文件");
+            ui.separator();
+            ui.add_enabled_ui(connected, |ui| {
+                if ui.button("上级目录").clicked() {
+                    let parent = Self::remote_parent(&self.sftp_path);
+                    self.open_remote_dir(parent);
+                }
+                if ui.button("刷新").clicked() {
+                    self.request_sftp_list();
+                }
+                ui.label("远程目录");
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.sftp_path)
+                        .desired_width(ui.available_width().max(220.0))
+                        .hint_text("/root、/tmp 或 ."),
+                );
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let path = self.sftp_path.trim().to_string();
+                    self.open_remote_dir(path);
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled(
+                connected,
+                egui::Button::new("上传本地文件到当前目录")
+                    .fill(Color32::from_rgb(35, 112, 160))
+                    .min_size(Vec2::new(190.0, 28.0)),
+            )
+            .clicked()
+            .then(|| self.request_sftp_upload());
+            if ui
+                .add_enabled(
+                    connected && self.sftp_selected.is_some(),
+                    egui::Button::new("下载选中文件").min_size(Vec2::new(120.0, 28.0)),
+                )
+                .clicked()
+            {
+                self.request_sftp_download();
+            }
+            ui.checkbox(&mut self.sftp_overwrite, "覆盖已有文件（谨慎）");
+            if self.sftp_busy {
+                ui.spinner();
+                ui.label("正在读取目录…");
+            }
+        });
+        if let Some((name, transferred, total)) = &self.sftp_transfer {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{name}：{} / {}",
+                    Self::format_file_size(*transferred),
+                    Self::format_file_size(*total)
+                ));
+                let fraction = if *total > 0 {
+                    (*transferred as f32 / *total as f32).clamp(0.0, 1.0)
+                } else if *transferred > 0 {
+                    0.5
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(260.0)
+                        .show_percentage(),
+                );
+            });
+        }
+        let message_color = if self.sftp_error {
+            Color32::from_rgb(235, 135, 135)
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        ui.label(RichText::new(&self.sftp_message).color(message_color));
+        ui.separator();
+
+        if !connected {
+            ui.label("请先在“SSH 终端”页连接并登录，再进行文件上传/下载。");
+            return;
+        }
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("sftp_file_scroll")
+                .auto_shrink([false, false])
+                .max_height(ui.available_height())
+                .show(ui, |ui| {
+                    egui::Grid::new("sftp_file_grid")
+                        .num_columns(3)
+                        .striped(true)
+                        .min_col_width(80.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("名称").strong());
+                            ui.label(RichText::new("类型").strong());
+                            ui.label(RichText::new("大小").strong());
+                            ui.end_row();
+                            let mut open_dir = None;
+                            for (index, entry) in self.sftp_entries.iter().enumerate() {
+                                let selected = self.sftp_selected == Some(index);
+                                let label = if entry.is_dir {
+                                    format!("[目录] {}/", entry.name)
+                                } else {
+                                    format!("[文件] {}", entry.name)
+                                };
+                                let response = ui.selectable_label(selected, label);
+                                if response.clicked() {
+                                    self.sftp_selected = Some(index);
+                                }
+                                if response.double_clicked() && entry.is_dir {
+                                    open_dir = Some(entry.path.clone());
+                                }
+                                ui.label(if entry.is_dir { "目录" } else { "文件" });
+                                ui.label(if entry.is_dir {
+                                    "-".to_string()
+                                } else {
+                                    Self::format_file_size(entry.size)
+                                });
+                                ui.end_row();
+                            }
+                            if self.sftp_entries.is_empty() {
+                                ui.label("（空目录）");
+                                ui.end_row();
+                            }
+                            if let Some(path) = open_dir {
+                                self.open_remote_dir(path);
+                            }
+                        });
+                });
+        });
+    }
+
+    fn save_terminal_log(&mut self) {
+        if self.terminal_output.is_empty() {
+            self.status("终端还没有可保存的输出", true);
+            return;
+        }
+        let name = format!("ssh-terminal-{}.txt", Local::now().format("%Y%m%d-%H%M%S"));
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("保存 SSH 终端输出")
+            .set_file_name(name)
+            .save_file()
+        else {
+            return;
+        };
+        match fs::write(&path, &self.terminal_output) {
+            Ok(()) => self.status(format!("终端输出已保存：{}", path.display()), false),
+            Err(e) => self.status(format!("保存失败：{e}"), true),
         }
     }
 
@@ -1083,23 +1730,27 @@ impl eframe::App for SerialApp {
             self.top(ui);
             ui.add_space(2.0);
         });
-        TopBottomPanel::bottom("send")
-            .resizable(true)
-            .default_height(150.0)
-            .min_height(120.0)
-            .show(ctx, |ui| {
-                ui.add_space(3.0);
-                self.send(ui);
-                ui.add_space(3.0);
-            });
-        SidePanel::right("quick")
-            .resizable(true)
-            .default_width(272.0)
-            .width_range(230.0..=420.0)
-            .show(ctx, |ui| {
-                ui.add_space(5.0);
-                self.quick(ui);
-            });
+        if self.tab == MainTab::Serial {
+            TopBottomPanel::bottom("send")
+                .resizable(true)
+                .default_height(150.0)
+                .min_height(120.0)
+                .show(ctx, |ui| {
+                    ui.add_space(3.0);
+                    self.send(ui);
+                    ui.add_space(3.0);
+                });
+        }
+        if self.tab == MainTab::Serial {
+            SidePanel::right("quick")
+                .resizable(true)
+                .default_width(272.0)
+                .width_range(230.0..=420.0)
+                .show(ctx, |ui| {
+                    ui.add_space(5.0);
+                    self.quick(ui);
+                });
+        }
         TopBottomPanel::bottom("status")
             .resizable(false)
             .show(ctx, |ui| {
@@ -1107,7 +1758,11 @@ impl eframe::App for SerialApp {
                 self.statusbar(ui);
                 ui.add_space(2.0);
             });
-        egui::CentralPanel::default().show(ctx, |ui| self.receive(ui));
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            MainTab::Serial => self.receive(ui),
+            MainTab::Terminal => self.ssh_terminal(ui),
+            MainTab::Files => self.ssh_files(ui),
+        });
         if self.help {
             self.help(ctx);
         }
@@ -1138,4 +1793,18 @@ fn validate_serial(s: &SerialSettings) -> Result<(), String> {
         return Err("波特率范围 300～3,000,000".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_parent_paths() {
+        assert_eq!(SerialApp::remote_parent("/tmp/upload"), "/tmp");
+        assert_eq!(SerialApp::remote_parent("/tmp/"), "/");
+        assert_eq!(SerialApp::remote_parent("/"), "/");
+        assert_eq!(SerialApp::remote_parent("."), ".");
+        assert_eq!(SerialApp::remote_parent("relative"), ".");
+    }
 }
