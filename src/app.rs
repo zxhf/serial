@@ -68,7 +68,9 @@ impl SerialApp {
             ports: Vec::new(),
             serial: None,
             ssh: None,
-            ssh_password: String::new(),
+            // The user explicitly supplied the target's initial password.
+            // Keep it in memory only; settings serialization never sees it.
+            ssh_password: "root".into(),
             console_password: String::new(),
             trust: false,
             connecting: false,
@@ -82,7 +84,8 @@ impl SerialApp {
             tx: 0,
             pending: VecDeque::new(),
             status: if ssh_mode {
-                "目标 192.168.0.100:22，请输入密码后连接".into()
+                "目标 192.168.0.100:22，初始密码已填入（仅本次运行）；首次连接请勾选信任新主机"
+                    .into()
             } else {
                 "就绪：选择串口后打开".into()
             },
@@ -272,22 +275,18 @@ impl SerialApp {
         }
         if let Some(e) = closed {
             match e {
-                Some(e) => {
-                    let low = e.to_ascii_lowercase();
-                    let msg = if low.contains("unknown server key") || low.contains("key changed") {
-                        format!("{e}。首次连接请勾选“信任新主机”；密钥变更请先核对服务器。")
-                    } else {
-                        e
-                    };
-                    self.close(&msg, true);
-                }
+                Some(e) => self.close(&e, true),
                 None => self.close("SSH 连接已断开", false),
             }
         } else if self.ssh.is_some()
             && self.connecting
-            && self.attempt.elapsed() > Duration::from_secs(45)
+            && self.attempt.elapsed()
+                > Duration::from_secs(self.s.ssh.connect_timeout_secs.max(3) * 2 + 45)
         {
-            self.close("SSH 登录超时，请检查网络、账号密码或服务器认证方式", true);
+            self.close(
+                "SSH 登录等待超时：服务器未完成认证或 shell 未响应，请查看设备 sshd 状态",
+                true,
+            );
         }
     }
 
@@ -624,6 +623,12 @@ impl SerialApp {
             }
             ui.checkbox(&mut self.trust, "信任新主机")
                 .on_hover_text("首次连接未知主机时记录公钥；密钥变更始终拒绝");
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.checkbox(&mut self.s.ssh.legacy_algorithms, "旧设备兼容算法")
+                    .on_hover_text(
+                        "保留现代算法优先，并补充 SHA1 KEX/MAC、AES-CBC、3DES、ECDH 和 DSA 主机密钥",
+                    );
+            });
         });
     }
 
@@ -994,21 +999,30 @@ impl SerialApp {
     }
 
     fn statusbar(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            let (c, mark) = if self.connected() {
-                (Color32::from_rgb(73, 190, 126), "●")
-            } else if self.error {
-                (Color32::from_rgb(224, 105, 105), "▲")
-            } else {
-                (Color32::from_rgb(135, 145, 155), "○")
-            };
+        let (c, mark) = if self.connected() {
+            (Color32::from_rgb(73, 190, 126), "●")
+        } else if self.error {
+            (Color32::from_rgb(224, 105, 105), "▲")
+        } else {
+            (Color32::from_rgb(135, 145, 155), "○")
+        };
+        ui.horizontal(|ui| {
             ui.label(RichText::new(mark).color(c));
-            ui.label(RichText::new(&self.status).color(if self.error {
-                Color32::from_rgb(235, 135, 135)
-            } else {
-                ui.visuals().text_color()
-            }));
+            ui.add(
+                egui::Label::new(RichText::new(&self.status).color(if self.error {
+                    Color32::from_rgb(235, 135, 135)
+                } else {
+                    ui.visuals().text_color()
+                }))
+                .selectable(true)
+                .wrap(),
+            );
+        });
+        ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("复制状态").clicked() {
+                    ui.ctx().copy_text(self.status.clone());
+                }
                 if ui.small_button("清零计数").clicked() {
                     self.rx = 0;
                     self.tx = 0;
@@ -1035,10 +1049,9 @@ impl SerialApp {
             .resizable(false)
             .default_width(520.0)
             .show(ctx, |ui| {
-                ui.label(
-                    "SSH：主机 192.168.0.100，端口 22，用户名 root，密码 root（密码不保存）。",
-                );
-                ui.label("首次连接请勾选“信任新主机”，然后点击“连接并登录”。");
+                ui.label("SSH：192.168.0.100:22，用户 root，初始密码 root（仅内存，不保存）。");
+                ui.label("首次连接请勾选“信任新主机”；旧设备协商失败时勾选“旧设备兼容算法”。");
+                ui.label("TCP 超时是网络/服务问题；密码被拒或仅允许 publickey 属于认证问题。");
                 ui.label("登录成功后，在下方输入 Linux 命令，Ctrl+Enter 或“发送”执行。");
                 ui.label("串口自动登录：识别 login/Password 提示并输入账号密码。");
                 ui.label("HEX 输入支持 AA 55 01、AA,55、0xAA 0x55。");

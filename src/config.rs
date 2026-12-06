@@ -75,6 +75,7 @@ pub struct SshSettings {
     pub port: u16,
     pub username: String,
     pub connect_timeout_secs: u64,
+    pub legacy_algorithms: bool,
 }
 impl Default for SshSettings {
     fn default() -> Self {
@@ -83,6 +84,7 @@ impl Default for SshSettings {
             port: 22,
             username: "root".into(),
             connect_timeout_secs: 10,
+            legacy_algorithms: true,
         }
     }
 }
@@ -218,4 +220,18 @@ pub fn save_settings(settings: &AppSettings) -> anyhow::Result<()> {
     fs::write(&tmp, serde_json::to_string_pretty(settings)?)?;
     fs::rename(tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_ssh_settings_enable_legacy_algorithms() {
+        let settings: SshSettings = serde_json::from_str(
+            r#"{"host":"192.168.0.100","port":22,"username":"root","connect_timeout_secs":10}"#,
+        )
+        .expect("old settings should deserialize");
+        assert!(settings.legacy_algorithms);
+    }
 }
