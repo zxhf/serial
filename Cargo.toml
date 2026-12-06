@@ -1,0 +1,25 @@
+[package]
+name = "sscom-rs"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A SSCOM-style cross-platform serial port assistant written in Rust"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "7.0"
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+encoding_rs = "0.8"
+rfd = "0.18"
+russh = { version = "0.66.1", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-rsa", "key-ecdsa", "hash-sha1"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serialport = "4.10"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "sync"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
