@@ -77,6 +77,7 @@ pub enum LineEnding {
     #[default]
     None,
     Lf,
+    Cr,
     CrLf,
 }
 
@@ -85,6 +86,7 @@ impl LineEnding {
         match self {
             Self::None => "不发送",
             Self::Lf => "LF (\\n)",
+            Self::Cr => "CR (\\r)",
             Self::CrLf => "CRLF (\\r\\n)",
         }
     }
@@ -93,6 +95,7 @@ impl LineEnding {
         match self {
             Self::None => b"",
             Self::Lf => b"\n",
+            Self::Cr => b"\r",
             Self::CrLf => b"\r\n",
         }
     }

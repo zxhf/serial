@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use serialport::{DataBits, FlowControl, Parity, StopBits};
 
 use crate::config::{FlowControlSetting, ParitySetting, SerialSettings};
+use crate::console_login::{ConsoleLogin, LoginAction};
 
 #[derive(Debug, Clone)]
 pub struct PortInfo {
@@ -100,6 +101,15 @@ pub struct SerialConnection {
 
 impl SerialConnection {
     pub fn open(settings: &SerialSettings, dtr: bool, rts: bool) -> Result<Self> {
+        Self::open_with_login(settings, dtr, rts, None)
+    }
+
+    pub fn open_with_login(
+        settings: &SerialSettings,
+        dtr: bool,
+        rts: bool,
+        login: Option<ConsoleLogin>,
+    ) -> Result<Self> {
         if settings.port.trim().is_empty() {
             return Err(anyhow!("请先选择串口"));
         }
@@ -151,7 +161,7 @@ impl SerialConnection {
         let worker = thread::Builder::new()
             .name(format!("serial-{port_name}"))
             .spawn(move || {
-                serial_worker(port, write_port, command_rx, event_tx);
+                serial_worker(port, write_port, command_rx, event_tx, login);
             })
             .context("无法创建串口收发线程")?;
 
@@ -199,6 +209,7 @@ fn serial_worker(
     mut write_port: Box<dyn serialport::SerialPort>,
     command_rx: Receiver<SerialCommand>,
     event_tx: Sender<SerialEvent>,
+    mut login: Option<ConsoleLogin>,
 ) {
     let mut buffer = [0_u8; 16 * 1024];
 
@@ -240,8 +251,26 @@ fn serial_worker(
                 thread::sleep(Duration::from_millis(5));
             }
             Ok(count) => {
+                let bytes = &buffer[..count];
+                if let Some(state) = login.as_mut() {
+                    match state.observe(bytes) {
+                        LoginAction::Write(credentials) | LoginAction::WriteSecret(credentials) => {
+                            if write_port.write_all(&credentials).is_err() {
+                                let _ = event_tx.send(SerialEvent::Closed(Some(
+                                    "自动登录时写入串口失败".to_owned(),
+                                )));
+                                return;
+                            }
+                            let _ = write_port.flush();
+                        }
+                        LoginAction::Finished => {
+                            login = None;
+                        }
+                        LoginAction::None => {}
+                    }
+                }
                 if event_tx
-                    .send(SerialEvent::Received(buffer[..count].to_vec()))
+                    .send(SerialEvent::Received(bytes.to_vec()))
                     .is_err()
                 {
                     return;

@@ -8,7 +8,10 @@ use crate::protocol::{LineEnding, TextEncoding};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub connection_mode: ConnectionMode,
     pub serial: SerialSettings,
+    pub ssh: SshSettings,
+    pub console_login: ConsoleLoginSettings,
     pub receive_hex: bool,
     pub receive_timestamp: bool,
     pub auto_scroll: bool,
@@ -26,7 +29,10 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            connection_mode: ConnectionMode::Serial,
             serial: SerialSettings::default(),
+            ssh: SshSettings::default(),
+            console_login: ConsoleLoginSettings::default(),
             receive_hex: false,
             receive_timestamp: true,
             auto_scroll: true,
@@ -48,6 +54,60 @@ impl Default for AppSettings {
                 QuickCommand::new("指令 7", "", false, false),
                 QuickCommand::new("指令 8", "", false, false),
             ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ConnectionMode {
+    #[default]
+    Serial,
+    Ssh,
+}
+
+impl ConnectionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Serial => "串口 / 控制台",
+            Self::Ssh => "SSH 网络登录",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshSettings {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub connect_timeout_secs: u64,
+}
+
+impl Default for SshSettings {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 22,
+            username: "root".to_owned(),
+            connect_timeout_secs: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConsoleLoginSettings {
+    pub enabled: bool,
+    pub username: String,
+    pub prompt_timeout_secs: u64,
+}
+
+impl Default for ConsoleLoginSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            username: "root".to_owned(),
+            prompt_timeout_secs: 20,
         }
     }
 }

@@ -9,10 +9,14 @@ use eframe::egui::{
 };
 
 use sscom_rs::config::{
-    self, AppSettings, FlowControlSetting, ParitySetting, QuickCommand, SerialSettings,
+    self, AppSettings, ConnectionMode, FlowControlSetting, ParitySetting, QuickCommand,
+    SerialSettings,
 };
+use sscom_rs::console_login::ConsoleLogin;
 use sscom_rs::protocol::{self, LineEnding, TextEncoding};
 use sscom_rs::serial::{PortInfo, SerialConnection, SerialEvent, list_ports};
+use sscom_rs::ssh::{SshConnection, SshEvent};
+use sscom_rs::terminal::AnsiFilter;
 
 const MAX_LOG_BYTES: usize = 2_000_000;
 const REPAINT_INTERVAL: Duration = Duration::from_millis(30);
@@ -27,12 +31,19 @@ struct LogEntry {
     time: DateTime<Local>,
     direction: Direction,
     bytes: Vec<u8>,
+    ssh_terminal: bool,
 }
 
 pub struct SerialApp {
     settings: AppSettings,
     ports: Vec<PortInfo>,
     connection: Option<SerialConnection>,
+    ssh_connection: Option<SshConnection>,
+    ssh_password: String,
+    console_password: String,
+    trust_unknown_host: bool,
+    connecting: bool,
+    last_ssh_attempt: Instant,
     receive_input: String,
     log_entries: Vec<LogEntry>,
     log_bytes: usize,
@@ -55,10 +66,17 @@ pub struct SerialApp {
 impl SerialApp {
     pub fn new(settings: AppSettings) -> Self {
         let saved_config_json = serde_json::to_string(&settings).unwrap_or_default();
+        let initial_ssh_mode = settings.connection_mode == ConnectionMode::Ssh;
         let mut app = Self {
             settings,
             ports: Vec::new(),
             connection: None,
+            ssh_connection: None,
+            ssh_password: String::new(),
+            console_password: String::new(),
+            trust_unknown_host: false,
+            connecting: false,
+            last_ssh_attempt: Instant::now(),
             receive_input: String::new(),
             log_entries: Vec::new(),
             log_bytes: 0,
@@ -67,7 +85,11 @@ impl SerialApp {
             rx_count: 0,
             tx_count: 0,
             pending_tx: VecDeque::new(),
-            status: "就绪：选择串口后打开".to_owned(),
+            status: if initial_ssh_mode {
+                "就绪：填写 SSH 主机和密码后连接".to_owned()
+            } else {
+                "就绪：选择串口后打开".to_owned()
+            },
             status_is_error: false,
             timed_running: false,
             next_tick: Instant::now(),
@@ -92,7 +114,11 @@ impl SerialApp {
     }
 
     fn connected(&self) -> bool {
-        self.connection.is_some()
+        self.connection.is_some() || self.ssh_connection.is_some()
+    }
+
+    fn is_ssh(&self) -> bool {
+        self.settings.connection_mode == ConnectionMode::Ssh
     }
 
     fn refresh_ports(&mut self) {
@@ -111,8 +137,31 @@ impl SerialApp {
     }
 
     fn toggle_connection(&mut self) {
-        if self.connected() {
-            self.close_port("串口已关闭", false);
+        if self.connected() || self.connecting {
+            self.close_port("连接已关闭", false);
+            return;
+        }
+
+        self.timed_running = false;
+        self.pending_tx.clear();
+        if self.is_ssh() {
+            if self.ssh_password.is_empty() {
+                self.set_status("请输入 SSH 密码", true);
+                return;
+            }
+            match SshConnection::connect(
+                &self.settings.ssh,
+                self.ssh_password.clone(),
+                self.trust_unknown_host,
+            ) {
+                Ok(connection) => {
+                    self.ssh_connection = Some(connection);
+                    self.connecting = true;
+                    self.last_ssh_attempt = Instant::now();
+                    self.set_status("正在连接 SSH 并验证账号密码…", false);
+                }
+                Err(error) => self.set_status(format!("{error:#}"), true),
+            }
             return;
         }
 
@@ -120,19 +169,38 @@ impl SerialApp {
             self.set_status(error, true);
             return;
         }
+        let login = if self.settings.console_login.enabled {
+            if self.console_password.is_empty() {
+                self.set_status("已启用控制台自动登录，请输入登录密码", true);
+                return;
+            }
+            Some(ConsoleLogin::with_timeout(
+                self.settings.console_login.username.clone(),
+                self.console_password.clone(),
+                Duration::from_secs(self.settings.console_login.prompt_timeout_secs.max(3)),
+            ))
+        } else {
+            None
+        };
 
-        match SerialConnection::open(&self.settings.serial, self.settings.dtr, self.settings.rts) {
+        match SerialConnection::open_with_login(
+            &self.settings.serial,
+            self.settings.dtr,
+            self.settings.rts,
+            login,
+        ) {
             Ok(connection) => {
                 self.connection = Some(connection);
-                self.timed_running = false;
-                self.pending_tx.clear();
                 self.set_status(
                     format!(
-                        "已打开 {} @ {} bps，{} 数据位，{} 停止位",
+                        "已打开 {} @ {} bps{}",
                         self.settings.serial.port,
                         self.settings.serial.baud_rate,
-                        self.settings.serial.data_bits,
-                        self.settings.serial.stop_bits
+                        if self.settings.console_login.enabled {
+                            "，等待登录提示…"
+                        } else {
+                            ""
+                        }
                     ),
                     false,
                 );
@@ -145,6 +213,10 @@ impl SerialApp {
         if let Some(mut connection) = self.connection.take() {
             connection.close();
         }
+        if let Some(mut connection) = self.ssh_connection.take() {
+            connection.close();
+        }
+        self.connecting = false;
         self.timed_running = false;
         self.pending_tx.clear();
         self.set_status(message, is_error);
@@ -171,13 +243,13 @@ impl SerialApp {
             match event {
                 SerialEvent::Received(bytes) => {
                     self.rx_count = self.rx_count.saturating_add(bytes.len() as u64);
-                    self.append_log(Direction::Rx, bytes);
+                    self.append_log(Direction::Rx, bytes, false);
                 }
                 SerialEvent::Sent(count) => {
                     self.tx_count = self.tx_count.saturating_add(count as u64);
                     let bytes = self.pending_tx.pop_front().unwrap_or_default();
                     if self.settings.show_sent && !bytes.is_empty() {
-                        self.append_log(Direction::Tx, bytes);
+                        self.append_log(Direction::Tx, bytes, false);
                     }
                 }
                 SerialEvent::Closed(error) => {
@@ -195,7 +267,75 @@ impl SerialApp {
         }
     }
 
-    fn append_log(&mut self, direction: Direction, bytes: Vec<u8>) {
+    fn poll_ssh(&mut self) {
+        let mut events = Vec::new();
+        if let Some(connection) = self.ssh_connection.as_mut() {
+            for _ in 0..512 {
+                match connection.try_recv() {
+                    Some(event) => events.push(event),
+                    None => break,
+                }
+            }
+        }
+
+        let mut closed = None;
+        for event in events {
+            match event {
+                SshEvent::Connected => {
+                    self.connecting = false;
+                    self.set_status(
+                        format!(
+                            "SSH 已登录 {}@{}:{}",
+                            self.settings.ssh.username,
+                            self.settings.ssh.host,
+                            self.settings.ssh.port
+                        ),
+                        false,
+                    );
+                }
+                SshEvent::Received(bytes) => {
+                    self.rx_count = self.rx_count.saturating_add(bytes.len() as u64);
+                    self.append_log(Direction::Rx, bytes, true);
+                }
+                SshEvent::Sent(count) => {
+                    self.tx_count = self.tx_count.saturating_add(count as u64);
+                    let bytes = self.pending_tx.pop_front().unwrap_or_default();
+                    if self.settings.show_sent && !bytes.is_empty() {
+                        self.append_log(Direction::Tx, bytes, false);
+                    }
+                }
+                SshEvent::Closed(error) => {
+                    closed = Some(error);
+                    break;
+                }
+            }
+        }
+
+        if let Some(error) = closed {
+            match error {
+                Some(error) => {
+                    let message = if error.to_ascii_lowercase().contains("unknown server key")
+                        || error.to_ascii_lowercase().contains("key changed")
+                    {
+                        format!(
+                            "{error}。若是首次连接，请勾选“信任新主机”后重试；若主机密钥已变更，请先核对服务器。"
+                        )
+                    } else {
+                        error
+                    };
+                    self.close_port(&message, true);
+                }
+                None => self.close_port("SSH 连接已断开", false),
+            }
+        } else if self.ssh_connection.is_some()
+            && self.connecting
+            && self.last_ssh_attempt.elapsed() > Duration::from_secs(45)
+        {
+            self.close_port("SSH 登录超时，请检查账号密码或服务器认证方式", true);
+        }
+    }
+
+    fn append_log(&mut self, direction: Direction, bytes: Vec<u8>, ssh_terminal: bool) {
         if bytes.is_empty() {
             return;
         }
@@ -204,6 +344,7 @@ impl SerialApp {
             time: Local::now(),
             direction,
             bytes,
+            ssh_terminal,
         });
 
         while self.log_bytes > MAX_LOG_BYTES && self.log_entries.len() > 1 {
@@ -225,6 +366,7 @@ impl SerialApp {
         };
         let mut rx_decoder = encoding.new_decoder();
         let mut tx_decoder = encoding.new_decoder();
+        let mut ssh_filter = AnsiFilter::default();
         let mut needs_prefix = true;
         let mut previous_direction = None;
 
@@ -261,10 +403,17 @@ impl SerialApp {
                     Direction::Rx => &mut rx_decoder,
                     Direction::Tx => &mut tx_decoder,
                 };
+                let filtered;
+                let source = if entry.ssh_terminal {
+                    filtered = ssh_filter.feed(&entry.bytes);
+                    &filtered
+                } else {
+                    &entry.bytes
+                };
                 let mut decoded = String::new();
                 // Worst case: every malformed input byte becomes a 3-byte U+FFFD.
-                decoded.reserve(entry.bytes.len() * 3 + 16);
-                let (result, _, _) = decoder.decode_to_string(&entry.bytes, &mut decoded, false);
+                decoded.reserve(source.len() * 3 + 16);
+                let (result, _, _) = decoder.decode_to_string(source, &mut decoded, false);
                 debug_assert_ne!(result, encoding_rs::CoderResult::OutputFull);
                 output.push_str(&decoded);
                 if decoded.ends_with('\n') {
@@ -329,16 +478,32 @@ impl SerialApp {
     }
 
     fn send_bytes(&mut self, bytes: Vec<u8>) -> bool {
-        let Some(connection) = self.connection.as_ref() else {
-            self.set_status("请先打开串口", true);
-            self.timed_running = false;
-            return false;
-        };
         if bytes.is_empty() {
             self.set_status("发送内容为空（HEX 模式请输入字节）", true);
             return false;
         }
-        match connection.send(bytes.clone()) {
+        let result = if let Some(connection) = self.connection.as_ref() {
+            connection.send(bytes.clone())
+        } else if let Some(connection) = self.ssh_connection.as_ref() {
+            if self.connecting {
+                self.set_status("SSH 正在登录，请稍候再发送", true);
+                return false;
+            }
+            connection.send(bytes.clone())
+        } else {
+            self.set_status(
+                if self.is_ssh() {
+                    "请先连接 SSH"
+                } else {
+                    "请先打开串口"
+                },
+                true,
+            );
+            self.timed_running = false;
+            return false;
+        };
+
+        match result {
             Ok(()) => {
                 self.pending_tx.push_back(bytes);
                 self.set_status("数据已写入发送队列", false);
@@ -425,129 +590,240 @@ impl SerialApp {
 
     fn top_panel(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("串口").strong());
+            ui.label(RichText::new("连接方式").strong());
+            ui.add_enabled_ui(!self.connected() && !self.connecting, |ui| {
+                ComboBox::from_id_salt("connection_mode")
+                    .selected_text(self.settings.connection_mode.label())
+                    .width(142.0)
+                    .show_ui(ui, |ui| {
+                        for mode in [ConnectionMode::Serial, ConnectionMode::Ssh] {
+                            if ui
+                                .selectable_value(
+                                    &mut self.settings.connection_mode,
+                                    mode,
+                                    mode.label(),
+                                )
+                                .clicked()
+                                && mode == ConnectionMode::Ssh
+                            {
+                                self.settings.send_line_ending = LineEnding::Cr;
+                            }
+                        }
+                    });
+            });
+            ui.separator();
+
+            if self.is_ssh() {
+                self.ssh_settings_panel(ui);
+            } else {
+                self.serial_settings_panel(ui);
+            }
+
+            let button_text = if self.connected() || self.connecting {
+                if self.is_ssh() {
+                    "断开 SSH"
+                } else {
+                    "关闭串口"
+                }
+            } else if self.is_ssh() {
+                "连接并登录"
+            } else {
+                "打开串口"
+            };
+            let button_color = if self.connected() || self.connecting {
+                Color32::from_rgb(178, 74, 74)
+            } else {
+                Color32::from_rgb(35, 132, 91)
+            };
+            let response = ui.add(
+                egui::Button::new(RichText::new(button_text).color(Color32::WHITE).strong())
+                    .fill(button_color)
+                    .min_size(Vec2::new(104.0, 28.0)),
+            );
+            if response.clicked() {
+                self.toggle_connection();
+            }
+        });
+
+        if !self.is_ssh() {
+            self.console_login_panel(ui);
+        }
+
+        if !self.is_ssh() && self.ports.is_empty() {
+            ui.label(
+                RichText::new(
+                    "提示：未列出设备时，可在端口下拉框顶部手动输入 COM3 或 /dev/ttyUSB0。",
+                )
+                .small()
+                .color(ui.visuals().weak_text_color()),
+            );
+        }
+    }
+
+    fn ssh_settings_panel(&mut self, ui: &mut Ui) {
+        let enabled = !self.connected() && !self.connecting;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.label("主机");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.ssh.host)
+                        .desired_width(150.0)
+                        .hint_text("192.168.1.10"),
+                );
+                ui.label("端口");
+                ui.add(
+                    egui::DragValue::new(&mut self.settings.ssh.port)
+                        .range(1..=65535)
+                        .speed(0.0)
+                        .suffix(""),
+                );
+                ui.label("用户名");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.ssh.username)
+                        .desired_width(90.0)
+                        .hint_text("root"),
+                );
+            });
+            ui.label("密码");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.ssh_password)
+                    .password(true)
+                    .desired_width(120.0)
+                    .hint_text("不保存"),
+            );
+            ui.checkbox(&mut self.trust_unknown_host, "信任新主机").on_hover_text(
+            "首次连接未知主机时，将公钥记录到 ~/.ssh/known_hosts；已记录的主机密钥变更始终拒绝。",
+        );
+        });
+    }
+
+    fn serial_settings_panel(&mut self, ui: &mut Ui) {
+        let port_enabled = !self.connected();
+        ui.label("端口");
+        ui.add_enabled_ui(port_enabled, |ui| {
             let port_text = if self.settings.serial.port.is_empty() {
                 "选择端口".to_owned()
             } else {
                 self.settings.serial.port.clone()
             };
-            let port_enabled = !self.connected();
-            ui.add_enabled_ui(port_enabled, |ui| {
-                ComboBox::from_id_salt("port_combo")
-                    .selected_text(port_text)
-                    .width(142.0)
-                    .show_ui(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.serial.port)
-                                .hint_text("可手动输入端口名")
-                                .desired_width(170.0),
+            ComboBox::from_id_salt("port_combo")
+                .selected_text(port_text)
+                .width(142.0)
+                .show_ui(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.serial.port)
+                            .hint_text("可手动输入端口名")
+                            .desired_width(170.0),
+                    );
+                    ui.separator();
+                    if self.ports.is_empty() {
+                        ui.label("未发现串口设备");
+                    }
+                    for port in &self.ports {
+                        let selected = self.settings.serial.port == port.name;
+                        if ui.selectable_label(selected, port.label()).clicked() {
+                            self.settings.serial.port = port.name.clone();
+                        }
+                    }
+                });
+        });
+        if ui.small_button("刷新").clicked() {
+            self.refresh_ports();
+        }
+
+        ui.label("波特率");
+        ui.add_enabled_ui(port_enabled, |ui| {
+            ComboBox::from_id_salt("baud_rate")
+                .selected_text(format!("{} bps", self.settings.serial.baud_rate))
+                .width(112.0)
+                .show_ui(ui, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.serial.baud_rate)
+                            .range(300..=3_000_000)
+                            .speed(0.0)
+                            .suffix(" bps"),
+                    );
+                    ui.separator();
+                    for rate in [
+                        1_200_u32, 2_400, 4_800, 9_600, 19_200, 38_400, 57_600, 115_200, 230_400,
+                        460_800, 921_600,
+                    ] {
+                        ui.selectable_value(
+                            &mut self.settings.serial.baud_rate,
+                            rate,
+                            format!("{rate}"),
                         );
-                        ui.separator();
-                        if self.ports.is_empty() {
-                            ui.label("未发现串口设备");
-                        }
-                        for port in &self.ports {
-                            let selected = self.settings.serial.port == port.name;
-                            if ui.selectable_label(selected, port.label()).clicked() {
-                                self.settings.serial.port = port.name.clone();
-                            }
-                        }
-                    });
-            });
-            if ui.small_button("刷新").clicked() {
-                self.refresh_ports();
-            }
+                    }
+                });
+        });
 
-            ui.label("波特率");
-            ui.add_enabled_ui(port_enabled, |ui| {
-                ComboBox::from_id_salt("baud_rate")
-                    .selected_text(format!("{} bps", self.settings.serial.baud_rate))
-                    .width(112.0)
-                    .show_ui(ui, |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.settings.serial.baud_rate)
-                                .range(300..=3_000_000)
-                                .speed(0.0)
-                                .suffix(" bps"),
+        ui.label("数据位");
+        ui.add_enabled_ui(port_enabled, |ui| {
+            ComboBox::from_id_salt("data_bits")
+                .selected_text(self.settings.serial.data_bits.to_string())
+                .width(58.0)
+                .show_ui(ui, |ui| {
+                    for bits in [5_u8, 6, 7, 8] {
+                        ui.selectable_value(
+                            &mut self.settings.serial.data_bits,
+                            bits,
+                            bits.to_string(),
                         );
-                        ui.separator();
-                        for rate in [
-                            1_200_u32, 2_400, 4_800, 9_600, 19_200, 38_400, 57_600, 115_200,
-                            230_400, 460_800, 921_600,
-                        ] {
-                            ui.selectable_value(
-                                &mut self.settings.serial.baud_rate,
-                                rate,
-                                format!("{rate}"),
-                            );
-                        }
-                    });
-            });
+                    }
+                });
+        });
 
-            ui.label("数据位");
-            ui.add_enabled_ui(port_enabled, |ui| {
-                ComboBox::from_id_salt("data_bits")
-                    .selected_text(self.settings.serial.data_bits.to_string())
-                    .width(58.0)
-                    .show_ui(ui, |ui| {
-                        for bits in [5_u8, 6, 7, 8] {
-                            ui.selectable_value(
-                                &mut self.settings.serial.data_bits,
-                                bits,
-                                bits.to_string(),
-                            );
-                        }
-                    });
-            });
+        ui.label("停止位");
+        ui.add_enabled_ui(port_enabled, |ui| {
+            ComboBox::from_id_salt("stop_bits")
+                .selected_text(self.settings.serial.stop_bits.to_string())
+                .width(52.0)
+                .show_ui(ui, |ui| {
+                    for bits in [1_u8, 2] {
+                        ui.selectable_value(
+                            &mut self.settings.serial.stop_bits,
+                            bits,
+                            bits.to_string(),
+                        );
+                    }
+                });
+        });
 
-            ui.label("停止位");
-            ui.add_enabled_ui(port_enabled, |ui| {
-                ComboBox::from_id_salt("stop_bits")
-                    .selected_text(self.settings.serial.stop_bits.to_string())
-                    .width(52.0)
-                    .show_ui(ui, |ui| {
-                        for bits in [1_u8, 2] {
-                            ui.selectable_value(
-                                &mut self.settings.serial.stop_bits,
-                                bits,
-                                bits.to_string(),
-                            );
-                        }
-                    });
-            });
+        ui.label("校验");
+        ui.add_enabled_ui(port_enabled, |ui| {
+            ComboBox::from_id_salt("parity")
+                .selected_text(self.settings.serial.parity.label())
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for parity in ParitySetting::ALL {
+                        ui.selectable_value(
+                            &mut self.settings.serial.parity,
+                            parity,
+                            parity.label(),
+                        );
+                    }
+                });
+        });
 
-            ui.label("校验");
-            ui.add_enabled_ui(port_enabled, |ui| {
-                ComboBox::from_id_salt("parity")
-                    .selected_text(self.settings.serial.parity.label())
-                    .width(88.0)
-                    .show_ui(ui, |ui| {
-                        for parity in ParitySetting::ALL {
-                            ui.selectable_value(
-                                &mut self.settings.serial.parity,
-                                parity,
-                                parity.label(),
-                            );
-                        }
-                    });
-            });
+        ui.label("流控");
+        ui.add_enabled_ui(port_enabled, |ui| {
+            ComboBox::from_id_salt("flow_control")
+                .selected_text(self.settings.serial.flow_control.label())
+                .width(100.0)
+                .show_ui(ui, |ui| {
+                    for flow in FlowControlSetting::ALL {
+                        ui.selectable_value(
+                            &mut self.settings.serial.flow_control,
+                            flow,
+                            flow.label(),
+                        );
+                    }
+                });
+        });
+    }
 
-            ui.label("流控");
-            ui.add_enabled_ui(port_enabled, |ui| {
-                ComboBox::from_id_salt("flow_control")
-                    .selected_text(self.settings.serial.flow_control.label())
-                    .width(100.0)
-                    .show_ui(ui, |ui| {
-                        for flow in FlowControlSetting::ALL {
-                            ui.selectable_value(
-                                &mut self.settings.serial.flow_control,
-                                flow,
-                                flow.label(),
-                            );
-                        }
-                    });
-            });
-
+    fn console_login_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
             let dtr_changed = ui.checkbox(&mut self.settings.dtr, "DTR").changed();
             let rts_changed = ui.checkbox(&mut self.settings.rts, "RTS").changed();
             if dtr_changed && let Some(connection) = &self.connection {
@@ -556,34 +832,34 @@ impl SerialApp {
             if rts_changed && let Some(connection) = &self.connection {
                 connection.set_rts(self.settings.rts);
             }
-
-            let button_text = if self.connected() {
-                "关闭串口"
-            } else {
-                "打开串口"
-            };
-            let button_color = if self.connected() {
-                Color32::from_rgb(178, 74, 74)
-            } else {
-                Color32::from_rgb(35, 132, 91)
-            };
-            let response = ui.add(
-                egui::Button::new(RichText::new(button_text).color(Color32::WHITE).strong())
-                    .fill(button_color)
-                    .min_size(Vec2::new(92.0, 28.0)),
-            );
-            if response.clicked() {
-                self.toggle_connection();
-            }
+            ui.separator();
+            ui.checkbox(
+                &mut self.settings.console_login.enabled,
+                "串口控制台自动登录 Linux",
+            )
+            .on_hover_text("打开串口后等待 login/Password 提示，自动输入一次账号和密码。");
+            ui.add_enabled_ui(self.settings.console_login.enabled, |ui| {
+                ui.label("账号");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.console_login.username)
+                        .desired_width(90.0)
+                        .hint_text("root"),
+                );
+                ui.label("密码");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.console_password)
+                        .password(true)
+                        .desired_width(120.0)
+                        .hint_text("仅本次运行有效"),
+                );
+                ui.label("提示超时");
+                ui.add(
+                    egui::DragValue::new(&mut self.settings.console_login.prompt_timeout_secs)
+                        .range(3..=300)
+                        .suffix(" 秒"),
+                );
+            });
         });
-
-        if self.ports.is_empty() {
-            ui.label(
-                RichText::new("提示：未列出设备时，可在串口下拉框顶部手动输入设备路径（如 COM3 或 /dev/ttyUSB0）。")
-                    .small()
-                    .color(ui.visuals().weak_text_color()),
-            );
-        }
     }
 
     fn receive_panel(&mut self, ui: &mut Ui) {
@@ -878,13 +1154,15 @@ impl SerialApp {
             .default_width(520.0)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                ui.label("1. 选择串口和波特率，点击“打开串口”。");
-                ui.label("2. 接收区可切换 HEX、时间戳、GBK 解码，并可保存为文本日志。");
-                ui.label("3. 发送区支持 UTF-8/GBK、HEX、LF/CRLF 结尾及 10ms 起的循环发送。");
-                ui.label("4. 右侧快捷指令可独立设置 HEX 和文本结尾；Ctrl+Enter 发送主输入框。");
-                ui.label(
-                    "5. 配置和快捷指令在退出时保存。Linux 访问串口通常需要 dialout 用户组权限。",
-                );
+                ui.label("串口：选择端口和波特率，点击“打开串口”。");
+                ui.label("串口自动登录：勾选后输入账号密码，打开串口并等待 login/Password 提示。");
+                ui.label("SSH：选择“SSH 网络登录”，填写主机、端口、用户名和密码后点击连接。");
+                ui.label("首次连接新主机可勾选“信任新主机”；主机密钥变更时始终拒绝连接。");
+                ui.label("接收区支持 HEX、时间戳、GBK 解码、ANSI 过滤和文本日志保存。");
+                ui.label("发送区支持 UTF-8/GBK、HEX、LF/CRLF 结尾及 10ms 起的循环发送。");
+                ui.label("右侧快捷指令可独立设置 HEX 和文本结尾；Ctrl+Enter 发送主输入框。");
+                ui.label("密码仅保留在本次运行内存中，不会写入配置或自动登录日志。");
+                ui.label("Linux 访问串口通常需要 dialout 用户组权限。");
                 ui.separator();
                 if let Some(path) = config::config_path() {
                     ui.label(format!("配置文件：{}", path.display()));
@@ -898,6 +1176,7 @@ impl SerialApp {
 impl eframe::App for SerialApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_serial();
+        self.poll_ssh();
         self.update_timed_send(ctx);
         if self.last_port_refresh.elapsed() > Duration::from_secs(5) && !self.connected() {
             self.refresh_ports();
@@ -963,6 +1242,9 @@ impl eframe::App for SerialApp {
 impl Drop for SerialApp {
     fn drop(&mut self) {
         if let Some(mut connection) = self.connection.take() {
+            connection.close();
+        }
+        if let Some(mut connection) = self.ssh_connection.take() {
             connection.close();
         }
         let _ = config::save_settings(&self.settings);
