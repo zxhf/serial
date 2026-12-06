@@ -1,0 +1,2 @@
+b93272210f849d17ce2ee3ee70dc85c907e8f8fed0f77d89ed1fd5c29ddc930e  dist/sscom-rs-linux-x86_64
+d7da4f63ce8c65ff6e522b2664598ae4e5cc39753cf93e472c52da3cdc8eb071  dist/sscom-rs-windows-x64.exe
