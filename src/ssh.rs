@@ -1,9 +1,9 @@
 use crate::config::Settings;
 use anyhow::{Context, Result, anyhow, bail};
-use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
+use russh::ChannelMsg;
+use russh::client::{self, KeyboardInteractiveAuthResponse};
 use russh::keys::PublicKeyOrCertificate;
 use russh::keys::known_hosts::{check_known_hosts_path, learn_known_hosts_path};
-use russh::ChannelMsg;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use std::borrow::Cow;
@@ -79,7 +79,6 @@ pub enum SftpEvent {
 #[derive(Debug)]
 pub enum SshCommand {
     Write(Vec<u8>),
-    Resize { cols: u32, rows: u32 },
     Sftp(SftpRequest),
     Disconnect,
 }
@@ -234,9 +233,6 @@ async fn run(
                         let _ = events.send(SshEvent::Closed(format!("发送数据失败：{err}")));
                         break;
                     }
-                }
-                Some(SshCommand::Resize { cols, rows }) => {
-                    let _ = channel.window_change(cols, rows, 0, 0).await;
                 }
                 Some(SshCommand::Sftp(request)) => {
                     let id = request.id();
@@ -406,11 +402,7 @@ async fn serve_sftp(
     }
 }
 
-async fn list_dir(
-    sftp: &SftpSession,
-    id: u64,
-    path: &str,
-) -> Result<SftpEvent> {
+async fn list_dir(sftp: &SftpSession, id: u64, path: &str) -> Result<SftpEvent> {
     let target = if path.trim().is_empty() {
         "/".to_string()
     } else {
@@ -541,10 +533,7 @@ async fn download_file(
     }
     let total = metadata.len();
     if !overwrite && tokio::fs::try_exists(local).await.unwrap_or(false) {
-        bail!(
-            "本地已存在 {}，如需覆盖请勾选“允许覆盖”",
-            local.display()
-        );
+        bail!("本地已存在 {}，如需覆盖请勾选“允许覆盖”", local.display());
     }
     if let Some(parent) = local.parent()
         && !parent.as_os_str().is_empty()
@@ -639,5 +628,140 @@ mod tests {
         assert!(kex.contains(&russh::kex::DH_G14_SHA1));
         let default_count = russh::Preferred::default().kex.len();
         assert_eq!(&kex[..default_count], &russh::Preferred::default().kex[..]);
+    }
+
+    fn next_sftp_event(handle: &SshHandle, timeout: Duration) -> Option<SftpEvent> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match handle.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(SshEvent::Sftp(event)) => return Some(event),
+                Ok(SshEvent::Closed(message)) => panic!("连接被关闭：{message}"),
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
+    #[test]
+    #[ignore]
+    fn real_ssh_and_sftp_roundtrip() {
+        let host = std::env::var("SSCOM_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        let port: u16 = std::env::var("SSCOM_TEST_PORT")
+            .unwrap_or_else(|_| "2222".into())
+            .parse()
+            .unwrap();
+        let username = std::env::var("SSCOM_TEST_USER").unwrap_or_else(|_| "sscomtest".into());
+        let password = std::env::var("SSCOM_TEST_PASS").unwrap_or_else(|_| "testpass".into());
+        let settings = crate::config::SshSettings {
+            host,
+            port,
+            username,
+            legacy_algorithms: true,
+        };
+        let handle = SshHandle::spawn(settings, password);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut shell = String::new();
+        let mut connected = false;
+        while Instant::now() < deadline && !connected {
+            match handle.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(SshEvent::Connected) => connected = true,
+                Ok(SshEvent::Received(data)) => {
+                    shell.push_str(&String::from_utf8_lossy(&data));
+                }
+                Ok(SshEvent::Closed(message)) => panic!("无法连接：{message}"),
+                _ => {}
+            }
+        }
+        assert!(connected, "未收到 Connected 事件");
+
+        handle.send(SshCommand::Write(b"echo SSCOM_OK\r".to_vec()));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && !shell.contains("SSCOM_OK") {
+            if let Ok(SshEvent::Received(data)) =
+                handle.events.recv_timeout(Duration::from_millis(100))
+            {
+                shell.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(shell.contains("SSCOM_OK"), "shell 输出：{shell}");
+
+        handle.send(SshCommand::Sftp(SftpRequest::List {
+            id: 1,
+            path: ".".into(),
+        }));
+        let mut listed = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && !listed {
+            match next_sftp_event(&handle, Duration::from_secs(1)) {
+                Some(SftpEvent::Listed { id: 1, .. }) => listed = true,
+                Some(SftpEvent::Failed { message, .. }) => panic!("列目录失败：{message}"),
+                Some(_) => {}
+                None => {}
+            }
+        }
+        assert!(listed, "未收到目录列表");
+
+        let local_dir = std::env::temp_dir().join("sscom-sftp-test");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        let source = local_dir.join("upload.bin");
+        let content: Vec<u8> = (0..100_000u32).map(|value| (value % 251) as u8).collect();
+        std::fs::write(&source, &content).unwrap();
+
+        handle.send(SshCommand::Sftp(SftpRequest::Upload {
+            id: 2,
+            local: source.clone(),
+            remote_dir: ".".into(),
+            overwrite: true,
+        }));
+        let mut uploaded = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !uploaded {
+            match next_sftp_event(&handle, Duration::from_secs(1)) {
+                Some(SftpEvent::Finished {
+                    id: 2,
+                    message,
+                    uploaded: true,
+                }) => {
+                    println!("{message}");
+                    uploaded = true;
+                }
+                Some(SftpEvent::Failed { message, .. }) => panic!("上传失败：{message}"),
+                Some(_) => {}
+                None => {}
+            }
+        }
+        assert!(uploaded, "上传未完成");
+
+        let target = local_dir.join("download.bin");
+        let _ = std::fs::remove_file(&target);
+        handle.send(SshCommand::Sftp(SftpRequest::Download {
+            id: 3,
+            remote: "./upload.bin".into(),
+            local: target.clone(),
+            overwrite: true,
+        }));
+        let mut downloaded = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !downloaded {
+            match next_sftp_event(&handle, Duration::from_secs(1)) {
+                Some(SftpEvent::Finished {
+                    id: 3,
+                    message,
+                    uploaded: false,
+                }) => {
+                    println!("{message}");
+                    downloaded = true;
+                }
+                Some(SftpEvent::Failed { message, .. }) => panic!("下载失败：{message}"),
+                Some(_) => {}
+                None => {}
+            }
+        }
+        assert!(downloaded, "下载未完成");
+        assert_eq!(std::fs::read(&target).unwrap(), content, "回读内容不一致");
+        println!("SFTP_ROUNDTRIP_OK {} bytes", content.len());
+        handle.send(SshCommand::Disconnect);
     }
 }

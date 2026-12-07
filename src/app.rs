@@ -1,8 +1,6 @@
 use crate::config::Settings;
 use crate::serial::{self, PortInfo, SerialConnection};
-use crate::ssh::{
-    RemoteEntry, SftpEvent, SftpRequest, SshCommand, SshEvent, SshHandle, remote_join,
-};
+use crate::ssh::{RemoteEntry, SftpEvent, SftpRequest, SshCommand, SshEvent, SshHandle};
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -267,9 +265,7 @@ impl App {
                     self.ssh_error.clear();
                     self.ssh_status = format!(
                         "已连接 {}@{}:{}",
-                        self.settings.ssh.username,
-                        self.settings.ssh.host,
-                        self.settings.ssh.port
+                        self.settings.ssh.username, self.settings.ssh.host, self.settings.ssh.port
                     );
                     self.sftp_loaded = false;
                     self.sftp_entries.clear();
@@ -313,9 +309,12 @@ impl App {
                 text
             }
             Err(_) => {
-                let (text, _, _) = encoding_rs::GBK.decode(&self.terminal_pending);
+                let text = encoding_rs::GBK
+                    .decode(&self.terminal_pending)
+                    .0
+                    .into_owned();
                 self.terminal_pending.clear();
-                text.into_owned()
+                text
             }
         };
 
@@ -338,7 +337,11 @@ impl App {
     fn send_terminal_line(&mut self) {
         let line = std::mem::take(&mut self.term_input);
         if !line.trim().is_empty()
-            && self.history.last().map(|last| last != &line).unwrap_or(true)
+            && self
+                .history
+                .last()
+                .map(|last| last != &line)
+                .unwrap_or(true)
         {
             self.history.push(line.clone());
             if self.history.len() > 200 {
@@ -733,15 +736,15 @@ impl App {
                         });
                     let send = ui.add_sized(
                         [200.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.send_text)
-                            .hint_text(if self.send_hex {
+                        egui::TextEdit::singleline(&mut self.send_text).hint_text(
+                            if self.send_hex {
                                 "HEX，如 01 03 00 00"
                             } else {
                                 "输入要发送的内容"
-                            }),
+                            },
+                        ),
                     );
-                    let enter =
-                        send.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = send.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if enter {
                         let text = std::mem::take(&mut self.send_text);
                         self.send_serial(&text);
@@ -881,9 +884,11 @@ impl App {
             }
             ui.separator();
             ui.label(
-                egui::RichText::new("回车发送；Ctrl+C / Ctrl+D / Ctrl+L 直接发送控制字符；↑/↓ 调历史")
-                    .weak()
-                    .small(),
+                egui::RichText::new(
+                    "回车发送；Ctrl+C / Ctrl+D / Ctrl+L 直接发送控制字符；↑/↓ 调历史",
+                )
+                .weak()
+                .small(),
             );
         });
         ui.separator();
@@ -914,8 +919,8 @@ impl App {
                             .hint_text("输入命令，回车发送")
                             .font(egui::TextStyle::Monospace),
                     );
-                    let enter = response.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter =
+                        response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if enter {
                         self.send_terminal_line();
                         response.request_focus();
@@ -962,11 +967,9 @@ impl App {
 
         ui.horizontal(|ui| {
             ui.label("远程目录");
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.sftp_path).desired_width(280.0),
-            );
-            let enter =
-                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let response =
+                ui.add(egui::TextEdit::singleline(&mut self.sftp_path).desired_width(280.0));
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if enter {
                 let path = self.sftp_path.clone();
                 self.request_list(path);
@@ -1004,8 +1007,7 @@ impl App {
             ui.separator();
             ui.label("保存到");
             ui.add(
-                egui::TextEdit::singleline(&mut self.settings.download_dir)
-                    .desired_width(160.0),
+                egui::TextEdit::singleline(&mut self.settings.download_dir).desired_width(160.0),
             );
             ui.checkbox(&mut self.overwrite, "允许覆盖");
             if ui
@@ -1089,10 +1091,7 @@ impl App {
     }
 
     fn request_initial_listing(&mut self) {
-        if self.tab == MainTab::Files
-            && self.ssh.is_some()
-            && !self.sftp_loaded
-            && !self.sftp_busy
+        if self.tab == MainTab::Files && self.ssh.is_some() && !self.sftp_loaded && !self.sftp_busy
         {
             let path = if self.sftp_path.trim().is_empty() {
                 ".".to_string()
@@ -1261,15 +1260,14 @@ fn parse_hex(input: &str) -> Result<Vec<u8>, String> {
         .filter(|ch| !ch.is_whitespace() && *ch != ',' && *ch != '-')
         .collect();
     let cleaned = cleaned.replace("0x", "").replace("0X", "");
-    if cleaned.len() % 2 != 0 {
+    if !cleaned.len().is_multiple_of(2) {
         return Err("HEX 内容必须为偶数个字符（每个字节两个字符）".into());
     }
     let chars: Vec<char> = cleaned.chars().collect();
     let mut bytes = Vec::with_capacity(chars.len() / 2);
     for pair in chars.chunks(2) {
         let text: String = pair.iter().collect();
-        let byte = u8::from_str_radix(&text, 16)
-            .map_err(|_| format!("无效的 HEX 内容：{text}"))?;
+        let byte = u8::from_str_radix(&text, 16).map_err(|_| format!("无效的 HEX 内容：{text}"))?;
         bytes.push(byte);
     }
     Ok(bytes)
@@ -1295,9 +1293,7 @@ fn trim_front(text: &mut String, max: usize, align_newline: bool) {
         return;
     }
     let mut cut = text.len() - max;
-    if align_newline
-        && let Some(position) = text[cut..].find('\n')
-    {
+    if align_newline && let Some(position) = text[cut..].find('\n') {
         cut += position + 1;
     }
     while !text.is_char_boundary(cut) {
