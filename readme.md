@@ -1,4 +1,4 @@
-# SSCOM-RS 串口助手 v0.3.0
+# SSCOM-RS 串口助手 v0.3.1
 
 使用 Rust + egui 编写的仿 SSCOM 串口调试工具，内置 SSH 终端和 SFTP 文件传输。
 

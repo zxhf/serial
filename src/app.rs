@@ -46,10 +46,12 @@ pub struct App {
     ssh_output: String,
     ssh_filter_ansi: bool,
     ssh_input: String,
+    focus_terminal: u8,
     ssh_history: Vec<String>,
     history_index: Option<usize>,
     history_draft: String,
     terminal_pending: Vec<u8>,
+    terminal_cr_pending: bool,
 
     sftp_path: String,
     sftp_entries: Vec<RemoteEntry>,
@@ -92,10 +94,12 @@ impl App {
             ssh_output: String::new(),
             ssh_filter_ansi: true,
             ssh_input: String::new(),
+            focus_terminal: 0,
             ssh_history: Vec::new(),
             history_index: None,
             history_draft: String::new(),
             terminal_pending: Vec::new(),
+            terminal_cr_pending: false,
             sftp_path: ".".into(),
             sftp_entries: Vec::new(),
             sftp_selected: None,
@@ -283,7 +287,10 @@ impl App {
         if self.ssh_filter_ansi {
             text = strip_ansi(&text);
         }
-        self.ssh_output.push_str(&text);
+        if text.is_empty() {
+            return;
+        }
+        apply_terminal_text(&mut self.ssh_output, &mut self.terminal_cr_pending, &text);
         truncate_chars(&mut self.ssh_output, 200_000);
     }
 
@@ -462,6 +469,9 @@ impl App {
             return;
         }
         self.tab = tab;
+        if tab == MainTab::Terminal {
+            self.focus_terminal = 3;
+        }
         if tab == MainTab::Files && self.ssh_connected {
             self.request_list();
         }
@@ -547,7 +557,7 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("v0.3.0").weak());
+                    ui.label(egui::RichText::new("v0.3.1").weak());
                 });
             });
             ui.add_space(2.0);
@@ -804,6 +814,7 @@ impl App {
                     self.stop_ssh();
                 } else {
                     self.start_ssh();
+                    self.focus_terminal = 3;
                 }
             }
             ui.label(format!("状态：{}", self.ssh_status));
@@ -833,13 +844,23 @@ impl App {
             });
         }
         ui.separator();
-        egui::ScrollArea::vertical()
+        let scroll = egui::ScrollArea::vertical()
             .id_salt("terminal_scroll")
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 until_label(ui, &self.ssh_output);
             });
+        let clicked_output = ui.input(|input| {
+            input.pointer.primary_clicked()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|pos| scroll.inner_rect.contains(pos))
+        });
+        if clicked_output {
+            self.focus_terminal = 3;
+        }
     }
 
     fn terminal_input_panel(&mut self, ctx: &egui::Context) {
@@ -854,6 +875,10 @@ impl App {
                         .hint_text("输入命令，回车发送")
                         .font(egui::TextStyle::Monospace),
                 );
+                if self.focus_terminal > 0 {
+                    response.request_focus();
+                    self.focus_terminal -= 1;
+                }
                 let enter =
                     response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 let send_clicked = ui
@@ -861,24 +886,34 @@ impl App {
                     .clicked();
                 if enter || send_clicked {
                     self.send_ssh_line();
-                    response.request_focus();
-                } else if response.has_focus() {
+                    ui.memory_mut(|memory| memory.request_focus(response.id));
+                } else if response.has_focus() || self.focus_terminal > 0 {
+                    let mut handled = false;
                     let modifiers = ui.input(|input| input.modifiers);
                     if modifiers.ctrl {
                         if ui.input(|input| input.key_pressed(egui::Key::C)) {
                             self.ssh_control(3);
+                            handled = true;
                         } else if ui.input(|input| input.key_pressed(egui::Key::D)) {
                             self.ssh_control(4);
+                            handled = true;
                         } else if ui.input(|input| input.key_pressed(egui::Key::L)) {
                             self.ssh_control(12);
+                            handled = true;
                         } else if ui.input(|input| input.key_pressed(egui::Key::U)) {
                             self.ssh_input.clear();
+                            handled = true;
                         }
                     }
                     if ui.input(|input| input.key_pressed(egui::Key::ArrowUp)) {
                         self.history_previous();
+                        handled = true;
                     } else if ui.input(|input| input.key_pressed(egui::Key::ArrowDown)) {
                         self.history_next();
+                        handled = true;
+                    }
+                    if handled {
+                        response.request_focus();
                     }
                 }
             });
@@ -1109,6 +1144,40 @@ pub fn remote_parent(path: &str) -> String {
     }
 }
 
+fn clear_last_terminal_line(text: &mut String) {
+    if text.ends_with('\n') {
+        return;
+    }
+    if let Some(position) = text.rfind('\n') {
+        text.truncate(position + 1);
+    } else {
+        text.clear();
+    }
+}
+
+fn apply_terminal_text(output: &mut String, cr_pending: &mut bool, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '\r' => *cr_pending = true,
+            '\n' => {
+                output.push('\n');
+                *cr_pending = false;
+            }
+            '\u{8}' if !output.ends_with('\n') => {
+                let _ = output.pop();
+            }
+            '\u{8}' => {}
+            _ => {
+                if *cr_pending {
+                    clear_last_terminal_line(output);
+                    *cr_pending = false;
+                }
+                output.push(ch);
+            }
+        }
+    }
+}
+
 fn truncate_chars(text: &mut String, limit: usize) {
     if text.len() <= limit {
         return;
@@ -1142,10 +1211,6 @@ fn strip_ansi(input: &str) -> String {
                 }
                 _ => {}
             },
-            '\r' => {}
-            '\u{8}' => {
-                output.pop();
-            }
             _ => output.push(ch),
         }
     }
@@ -1168,6 +1233,28 @@ mod tests {
     #[test]
     fn strips_ansi_sequences() {
         assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m"), "red");
-        assert_eq!(strip_ansi("a\r\nb"), "a\nb");
+        assert_eq!(strip_ansi("a\r\nb"), "a\r\nb");
+    }
+
+    #[test]
+    fn carriage_return_clears_current_line() {
+        let mut output = String::new();
+        let mut pending = false;
+        apply_terminal_text(&mut output, &mut pending, "prompt> p");
+        apply_terminal_text(&mut output, &mut pending, "\u{8}pwd");
+        assert_eq!(output, "prompt> pwd");
+
+        let mut output = "line1\nprompt> old".to_string();
+        let mut pending = false;
+        apply_terminal_text(&mut output, &mut pending, "\rnew");
+        assert_eq!(output, "line1\nnew");
+
+        let mut output = String::new();
+        let mut pending = false;
+        apply_terminal_text(&mut output, &mut pending, "line\r");
+        assert!(pending);
+        apply_terminal_text(&mut output, &mut pending, "\nnext");
+        assert_eq!(output, "line\nnext");
+        assert!(!pending);
     }
 }
