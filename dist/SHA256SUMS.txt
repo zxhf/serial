@@ -1,0 +1,3 @@
+87e7ff461761952085c763f5b07b7474c77c3d24bcedb695d1b0ae95cabb9e44  sscom-rs-linux-x86_64
+ea5930c748f1d8cbc7efebb4ffd6373a73da28a2b5f64999db742c666f83a9cd  ../sscom-linux-x86_64.zip
+e86769d6b605bd2ae20dd76cabf285e3b5887240a7be23f21db303cb0e8fd942  sscom-rs-source.zip
