@@ -187,19 +187,12 @@ impl App {
                     if msg == "已连接" {
                         self.ssh_connected = true;
                         self.focus_terminal = 3;
-                        self.term = vt100::Parser::new(
-                            self.last_term_size.1.max(TERM_ROWS),
-                            self.last_term_size.0.max(TERM_COLS),
-                            TERM_SCROLLBACK,
-                        );
-                        self.term_scrollback = 0;
+                        self.reset_terminal();
                         self.request_list(".".into());
-                        self.ssh_handle.as_ref().inspect(|h| {
-                            h.send(SshCommand::Resize {
-                                cols: self.last_term_size.0 as u32,
-                                rows: self.last_term_size.1 as u32,
-                            })
-                        });
+                        self.send_terminal_resize(
+                            self.last_term_size.0.max(TERM_COLS),
+                            self.last_term_size.1.max(TERM_ROWS),
+                        );
                     } else if msg == "已断开" || msg == "连接已关闭" || msg.starts_with("连接失败")
                     {
                         self.ssh_connected = false;
@@ -212,6 +205,7 @@ impl App {
                 }
                 SshEvent::Output(bytes) => {
                     self.term.process(&bytes);
+                    self.term_scrollback = self.term.screen().scrollback();
                 }
                 SshEvent::Sftp(event) => self.handle_sftp_event(event),
                 SshEvent::Disconnected => {
@@ -521,7 +515,7 @@ impl App {
             self.ssh_status = "请填写用户名".into();
             return;
         }
-        self.term = vt100::Parser::new(self.last_term_size.1, self.last_term_size.0, 5000);
+        self.reset_terminal();
         self.ssh_status = "正在连接…".into();
         let config = SshConfig {
             host: self.settings.ssh.host.trim().to_string(),
@@ -610,22 +604,16 @@ impl App {
             self.focus_terminal -= 1;
         }
 
-        // The terminal owns all editing/navigation keys while focused. egui must
-        // not turn Tab, arrows or Escape into focus changes.
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(
-                term_id,
-                egui::EventFilter {
-                    tab: true,
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    escape: true,
-                },
-            );
-        });
+        // While connected the terminal owns editing/navigation keys; egui
+        // must not turn Tab, arrows or Escape into focus changes.
+        let focus_filter = if self.ssh_connected {
+            TERM_EVENT_FILTER
+        } else {
+            egui::EventFilter::default()
+        };
+        ui.memory_mut(|m| m.set_focus_lock_filter(term_id, focus_filter));
         self.terminal_focus = ui.memory(|m| m.has_focus(term_id));
         if self.terminal_focus {
-            ui.memory_mut(|m| m.set_focus_lock_filter(term_id, TERM_EVENT_FILTER));
             let cursor = pos2(area.left() + 10.0, area.top() + 10.0);
             ui.ctx().output_mut(|output| {
                 output.ime = Some(egui::output::IMEOutput {
@@ -706,6 +694,17 @@ impl App {
                 ui.small(RichText::new(hint).color(color));
             });
         });
+    }
+
+    fn reset_terminal(&mut self) {
+        let (cols, rows) = if self.last_term_size == (0, 0) {
+            (TERM_COLS, TERM_ROWS)
+        } else {
+            self.last_term_size
+        };
+        self.term = vt100::Parser::new(rows, cols, TERM_SCROLLBACK);
+        self.term_scrollback = 0;
+        self.term_scroll_accum = 0.0;
     }
 
     fn send_terminal_resize(&self, cols: u16, rows: u16) {
@@ -834,16 +833,18 @@ impl App {
                 }
                 egui::Event::Ime(_) => {}
                 egui::Event::Paste(text) => {
-                    if modifiers.shift {
+                    let native_paste = modifiers.shift || (modifiers.mac_cmd && !modifiers.ctrl);
+                    if native_paste {
                         self.paste_remote(text);
                     } else {
-                        // Ctrl+V (and Cmd+V on macOS) must remain a terminal
-                        // control key; Ctrl+Shift+V is the paste shortcut.
+                        // Ctrl+V must remain a terminal control key;
+                        // Ctrl+Shift+V is the paste shortcut on Linux.
                         self.ssh_send_raw(vec![22]);
                     }
                 }
                 egui::Event::Copy => {
-                    if modifiers.shift {
+                    let native_copy = modifiers.shift || (modifiers.mac_cmd && !modifiers.ctrl);
+                    if native_copy {
                         self.copy_screen(ctx);
                     } else {
                         self.ssh_send_raw(vec![3]);
@@ -887,8 +888,9 @@ impl App {
             self.term_scrollback.saturating_add(lines)
         } else {
             self.term_scrollback.saturating_sub(lines)
-        }
-        .min(TERM_SCROLLBACK);
+        };
+        // `vt100` clamps this to the number of rows actually retained in its
+        // scrollback buffer, including when the current offset is zero.
         self.term.set_scrollback(next);
         self.term_scrollback = self.term.screen().scrollback();
     }
@@ -1395,7 +1397,7 @@ fn ansi256_color(index: u8) -> Color32 {
 
 fn key_sequence(key: Key, modifiers: egui::Modifiers, application_cursor: bool) -> Option<Vec<u8>> {
     let alt = modifiers.alt;
-    let ctrl = modifiers.ctrl || modifiers.command;
+    let ctrl = modifiers.ctrl;
     let shift = modifiers.shift;
 
     // Ctrl+letter is the classic C0 control byte. Ctrl+Shift+letter is mostly
