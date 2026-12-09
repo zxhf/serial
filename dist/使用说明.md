@@ -48,6 +48,8 @@ Linux x86_64，需要图形桌面环境（X11/Wayland + OpenGL）。缺少中文
 终端使用 `xterm-256color`，窗口或文件管理器宽度改变时会自动通知远端调整行列数。若远端程序没有立即重绘，可按 `Ctrl+L`，或在 `vi` 中执行 `:redraw!`。
 
 > 说明：图形界面无法做到与任意终端模拟器 100% 的行为完全相同，但常用 Shell、`vi`/Vim、`less`、`top` 所需的原始按键透传、VT 屏幕和尺寸同步均已支持。
+>
+> 若中文输入或显示变成 `?`，通常是远端 Shell 使用了 POSIX/C locale。可在远端执行 `export LANG=C.UTF-8 LC_ALL=C.UTF-8`（或服务器支持的其他 UTF-8 locale）后重试。
 
 ## 文件管理器（SFTP）
 

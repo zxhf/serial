@@ -854,7 +854,12 @@ impl App {
                     modifiers,
                     ..
                 } => {
-                    if modifiers.shift
+                    if modifiers.ctrl && modifiers.shift && key == Key::C {
+                        self.copy_screen(ctx);
+                    } else if modifiers.ctrl && modifiers.shift && key == Key::V {
+                        // The backend emits Event::Paste when clipboard text is
+                        // available. Never fall through to Ctrl+V here.
+                    } else if modifiers.shift
                         && !modifiers.ctrl
                         && !modifiers.alt
                         && matches!(key, Key::PageUp | Key::PageDown)
@@ -896,6 +901,13 @@ impl App {
     }
 
     fn paste_remote(&self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        // Clipboard managers commonly include a final newline. Pasting it into
+        // a shell would immediately execute the command; users expect to review
+        // the pasted command first and press Enter themselves.
+        let text = text.trim_end_matches(['\r', '\n']);
         if text.is_empty() {
             return;
         }
