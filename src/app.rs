@@ -4,10 +4,14 @@ use crate::ssh::{
     self, RemoteEntry, SftpEvent, SftpRequest, SshCommand, SshConfig, SshEvent, SshHandle,
 };
 use eframe::egui;
-use egui::{Align, Color32, FontId, Id, Key, Layout, RichText, Sense, pos2, vec2};
+use egui::{Align, Color32, FontId, Id, Key, Layout, Pos2, Rect, RichText, Sense, pos2, vec2};
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
+
+const TERM_COLS: u16 = 120;
+const TERM_ROWS: u16 = 36;
+const TERM_FONT_SIZE: f32 = 13.0;
 
 const COMMANDS: &[&str] = &[
     "ls",
@@ -146,19 +150,13 @@ pub struct App {
     ssh_rx: Receiver<SshEvent>,
     ssh_status: String,
     ssh_connected: bool,
-    ssh_output: String,
-    ssh_input: String,
-    cursor_pos: usize,
+    term: vt100::Parser,
     terminal_focus: bool,
     focus_terminal: u8,
-    cr_pending: bool,
-    history: Vec<String>,
-    history_index: Option<usize>,
+    last_term_size: (u16, u16),
+    term_scrollback: usize,
 
-    // 联想（仅在按下 Tab 后显示，直接绘制在输入内容后面）
-    completions: Vec<Completion>,
-    completion_index: Option<usize>,
-    completion_visible: bool,
+    // 远端目录补全缓存（供 SFTP 面板复用）
     completion_list_id: Option<u64>,
     completion_dir: String,
     completion_entries: Vec<RemoteEntry>,
@@ -212,17 +210,11 @@ impl App {
             ssh_rx,
             ssh_status: "未连接".into(),
             ssh_connected: false,
-            ssh_output: String::new(),
-            ssh_input: String::new(),
-            cursor_pos: 0,
+            term: vt100::Parser::new(TERM_ROWS, TERM_COLS, 5000),
             terminal_focus: false,
             focus_terminal: 0,
-            cr_pending: false,
-            history: Vec::new(),
-            history_index: None,
-            completions: Vec::new(),
-            completion_index: None,
-            completion_visible: false,
+            last_term_size: (TERM_COLS, TERM_ROWS),
+            term_scrollback: 0,
             completion_list_id: None,
             completion_dir: String::new(),
             completion_entries: Vec::new(),
@@ -301,8 +293,8 @@ impl App {
                     if msg == "已连接" {
                         self.ssh_connected = true;
                         self.focus_terminal = 3;
-                        self.ssh_output.clear();
-                        self.cr_pending = false;
+                        self.term =
+                            vt100::Parser::new(self.last_term_size.1, self.last_term_size.0, 5000);
                         self.request_list(".".into());
                     } else if msg == "已断开" || msg == "连接已关闭" || msg.starts_with("连接失败")
                     {
@@ -311,14 +303,11 @@ impl App {
                         self.sftp_busy = None;
                         self.sftp_progress = None;
                         self.sftp_entries.clear();
-                        self.completions.clear();
-                        self.completion_index = None;
-                        self.completion_visible = false;
                     }
                     self.ssh_status = msg;
                 }
-                SshEvent::Output(text) => {
-                    self.consume_output(&text);
+                SshEvent::Output(bytes) => {
+                    self.term.process(&bytes);
                 }
                 SshEvent::Sftp(event) => self.handle_sftp_event(event),
                 SshEvent::Disconnected => {
@@ -328,20 +317,6 @@ impl App {
                     self.sftp_progress = None;
                 }
             }
-        }
-    }
-
-    fn consume_output(&mut self, text: &str) {
-        if text.contains("\x1b[2J") || text.contains("\x1b[H\x1b[2J") {
-            self.ssh_output.clear();
-            self.cr_pending = false;
-        }
-        let clean = strip_ansi(text);
-        apply_terminal_text(&mut self.ssh_output, &mut self.cr_pending, &clean);
-        if self.ssh_output.len() > 400_000 {
-            let mut cut = self.ssh_output.len() - 200_000;
-            cut = floor_char_boundary(&self.ssh_output, cut);
-            self.ssh_output.drain(..cut);
         }
     }
 
@@ -653,13 +628,7 @@ impl App {
             self.ssh_status = "请填写用户名".into();
             return;
         }
-        self.ssh_output.clear();
-        self.ssh_input.clear();
-        self.cursor_pos = 0;
-        self.cr_pending = false;
-        self.completions.clear();
-        self.completion_index = None;
-        self.completion_visible = false;
+        self.term = vt100::Parser::new(self.last_term_size.1, self.last_term_size.0, 5000);
         self.ssh_status = "正在连接…".into();
         let config = SshConfig {
             host: self.settings.ssh.host.trim().to_string(),
@@ -736,12 +705,8 @@ impl App {
     fn terminal_ui(&mut self, ui: &mut egui::Ui) {
         let term_id = Id::new("ssh_terminal_area");
         let area = ui.available_rect_before_wrap();
-        let _ = ui.interact(area, term_id, Sense::click());
-        let clicked = ui.ctx().input(|i| i.pointer.primary_clicked());
-        if clicked
-            && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
-            && area.contains(pos)
-        {
+        let response = ui.interact(area, term_id, Sense::click_and_drag());
+        if response.clicked() || response.dragged() {
             ui.memory_mut(|m| m.request_focus(term_id));
             self.terminal_focus = true;
             self.focus_terminal = 0;
@@ -761,52 +726,56 @@ impl App {
             self.terminal_focus = true;
         }
 
-        if self.terminal_focus {
-            self.handle_terminal_input(ui);
-            if self.completion_visible {
-                self.update_completions();
+        let char_w = ui
+            .painter()
+            .layout_no_wrap(
+                "M".to_string(),
+                FontId::monospace(TERM_FONT_SIZE),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+            .max(6.0);
+        let line_h = TERM_FONT_SIZE + 5.0;
+        let cols = ((area.width() - 16.0) / char_w).floor().clamp(20.0, 400.0) as u16;
+        let rows = ((area.height() - 30.0) / line_h).floor().clamp(5.0, 200.0) as u16;
+        let size = (cols, rows);
+        if size != self.last_term_size {
+            self.last_term_size = size;
+            self.term.set_size(rows, cols);
+            if self.ssh_connected {
+                self.ssh_handle.as_ref().inspect(|h| {
+                    h.send(SshCommand::Resize {
+                        cols: cols as u32,
+                        rows: rows as u32,
+                    })
+                });
             }
         }
 
+        if self.terminal_focus {
+            self.handle_terminal_input(ui);
+        }
+
         egui::Frame::new()
-            .fill(Color32::from_rgb(16, 18, 22))
-            .inner_margin(egui::Margin::same(8))
+            .fill(Color32::from_rgb(12, 14, 18))
+            .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.ssh_output.is_empty() {
-                            ui.colored_label(
-                                Color32::from_gray(110),
-                                "连接后即可在此直接输入命令。点击页面任意位置即可聚焦输入。",
-                            );
-                        } else {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&self.ssh_output)
-                                        .monospace()
-                                        .size(13.0)
-                                        .color(Color32::from_rgb(210, 220, 230)),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Wrap),
-                            );
-                        }
-                        self.draw_prompt(ui);
-                    });
+                self.draw_terminal_grid(ui, char_w, line_h, cols, rows);
             });
 
-        // 底部提示
         ui.horizontal(|ui| {
             ui.small(
-                RichText::new("Tab 显示/补全候选 · ↑↓ 切换候选或历史 · Enter 执行 · Esc 关闭候选 · Ctrl+C 中断")
-                    .color(Color32::from_gray(110)),
+                RichText::new(
+                    "完整交互终端：直接输入；vi/vim/top/less 与方向键、Tab 均发给远端 · 滚轮查看历史",
+                )
+                .color(Color32::from_gray(110)),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let hint = if self.ssh_connected {
-                    "已连接"
+                    format!("已连接  {cols}×{rows}")
                 } else {
-                    "未连接"
+                    "未连接".into()
                 };
                 let color = if self.ssh_connected {
                     Color32::from_rgb(120, 200, 120)
@@ -818,133 +787,111 @@ impl App {
         });
     }
 
-    fn draw_prompt(&mut self, ui: &mut egui::Ui) {
-        let font = FontId::monospace(13.0);
-        let line_height = 20.0;
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), line_height), Sense::click());
-        if response.clicked() {
-            self.terminal_focus = true;
-            self.focus_terminal = 3;
-            ui.memory_mut(|m| m.request_focus(Id::new("ssh_terminal_area")));
-        }
-
-        let painter = ui.painter().with_clip_rect(rect);
-        let prompt_color = Color32::from_rgb(120, 210, 140);
-        let input_color = Color32::from_rgb(225, 232, 240);
-
-        let prefix = "$ ";
-        let full = format!("{prefix}{}", self.ssh_input);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(full.clone(), font.clone(), input_color);
-        let cursor_galley = ui.painter().layout_no_wrap(
-            format!("{prefix}{}", &self.ssh_input[..self.cursor_pos]),
-            font.clone(),
-            input_color,
+    fn draw_terminal_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        char_w: f32,
+        line_h: f32,
+        cols: u16,
+        rows: u16,
+    ) {
+        let total_w = cols as f32 * char_w;
+        let total_h = rows as f32 * line_h;
+        let (rect, _) = ui.allocate_exact_size(
+            vec2(ui.available_width(), total_h.max(ui.available_height())),
+            Sense::hover(),
         );
-        let cursor_x = cursor_galley.size().x;
-        let max_width = (rect.width() - 8.0).max(10.0);
-        let offset = (cursor_x + 2.0 - max_width).max(0.0);
+        let painter = ui.painter().with_clip_rect(rect);
+        let origin = pos2(rect.left() + 2.0, rect.top() + 2.0);
+        let font = FontId::monospace(TERM_FONT_SIZE);
+        let screen = self.term.screen();
+        let (cursor_row, cursor_col) = screen.cursor_position();
 
-        let text_pos = pos2(rect.left() - offset, rect.top() + 2.0);
-        let input_width = galley.size().x;
-        painter.galley(text_pos, galley, input_color);
-        // 美元符号单独着色，覆盖在文字上
-        let prompt_galley =
-            ui.painter()
-                .layout_no_wrap(prefix.to_string(), font.clone(), prompt_color);
-        painter.galley(text_pos, prompt_galley, prompt_color);
-
-        // Tab 补全：只在输入内容后面显示一条灰色建议，不显示列表或提示框。
-        let token_start = token_start(&self.ssh_input, self.cursor_pos);
-        let token = &self.ssh_input[token_start..self.cursor_pos];
-        let mut ghost = String::new();
-        if self.completion_visible && self.cursor_pos == self.ssh_input.len() {
-            if let Some(index) = self.completion_index {
-                if let Some(item) = self.completions.get(index) {
-                    ghost = item
-                        .insert
-                        .strip_prefix(token)
-                        .unwrap_or(&item.insert)
-                        .to_string();
+        for row in 0..rows {
+            let mut col = 0u16;
+            while col < cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    break;
+                };
+                if cell.is_wide_continuation() {
+                    col += 1;
+                    continue;
                 }
-            } else if let Some(item) = self.completions.first() {
-                ghost = item
-                    .insert
-                    .strip_prefix(token)
-                    .unwrap_or(&item.insert)
-                    .to_string();
-            }
-        }
-
-        let input_end_x = text_pos.x + input_width;
-        let ghost_x = input_end_x + if self.terminal_focus { 8.0 } else { 2.0 };
-        if !ghost.is_empty() {
-            let ghost_color = Color32::from_rgb(125, 155, 180);
-            let ghost_galley =
-                ui.painter()
-                    .layout_no_wrap(ghost.clone(), font.clone(), ghost_color);
-            painter.galley(pos2(ghost_x, text_pos.y), ghost_galley, ghost_color);
-        }
-
-        if self.ssh_input.is_empty() && !self.completion_visible {
-            let hint_galley = ui.painter().layout_no_wrap(
-                "输入命令…".to_string(),
-                FontId::monospace(13.0),
-                Color32::from_gray(95),
-            );
-            painter.galley(
-                pos2(text_pos.x + cursor_x, text_pos.y),
-                hint_galley,
-                Color32::from_gray(95),
-            );
-        }
-
-        let blink = (ui.ctx().input(|i| i.time) * 2.0) as i64 % 2 == 0;
-        if self.terminal_focus && blink {
-            let cursor_pos = pos2(rect.left() + cursor_x - offset, rect.top() + 2.0);
-            let cursor = egui::Rect::from_min_size(cursor_pos, vec2(7.5, 16.0));
-            painter.rect_filled(cursor, 0.0, Color32::from_rgb(200, 220, 255));
-            if self.cursor_pos < self.ssh_input.len() {
-                let ch = self.ssh_input[self.cursor_pos..]
-                    .chars()
-                    .next()
-                    .unwrap_or(' ')
-                    .to_string();
-                let ch_galley = ui.painter().layout_no_wrap(
+                let ch = cell.contents();
+                if ch.is_empty() || ch == " " {
+                    col += 1;
+                    continue;
+                }
+                let fg = vt_color(cell.fgcolor(), Color32::from_rgb(214, 222, 232));
+                let bg = vt_color(cell.bgcolor(), Color32::from_rgb(12, 14, 18));
+                let (fg, bg) = if cell.inverse() { (bg, fg) } else { (fg, bg) };
+                let x = origin.x + col as f32 * char_w;
+                let y = origin.y + row as f32 * line_h;
+                if bg != Color32::from_rgb(12, 14, 18) {
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(x, y), vec2(char_w, line_h)),
+                        0.0,
+                        bg,
+                    );
+                }
+                let color = if cell.bold() {
+                    Color32::from_rgb(
+                        fg.r().saturating_add(25),
+                        fg.g().saturating_add(25),
+                        fg.b().saturating_add(25),
+                    )
+                } else {
+                    fg
+                };
+                painter.text(
+                    pos2(x, y + 1.0),
+                    egui::Align2::LEFT_TOP,
                     ch,
-                    FontId::monospace(13.0),
-                    Color32::from_rgb(20, 24, 30),
+                    font.clone(),
+                    color,
                 );
-                painter.galley(pos2(cursor_pos.x, cursor_pos.y), ch_galley, Color32::BLACK);
+                if cell.underline() {
+                    painter.line_segment(
+                        [
+                            pos2(x, y + line_h - 2.0),
+                            pos2(x + char_w, y + line_h - 2.0),
+                        ],
+                        egui::Stroke::new(1.0, color),
+                    );
+                }
+                col += if cell.is_wide() { 2 } else { 1 };
             }
+        }
+
+        if self.terminal_focus
+            && self.ssh_connected
+            && self.term_scrollback == 0
+            && (ui.ctx().input(|i| i.time) * 2.0) as i64 % 2 == 0
+            && cursor_row < rows
+            && cursor_col < cols
+        {
+            let x = origin.x + cursor_col as f32 * char_w;
+            let y = origin.y + cursor_row as f32 * line_h;
+            painter.rect_filled(
+                Rect::from_min_size(pos2(x, y + 1.0), vec2(char_w.max(7.0), line_h - 2.0)),
+                0.0,
+                Color32::from_rgb(190, 215, 245),
+            );
         }
     }
-
-    // ---------------- 终端输入 ----------------
 
     fn handle_terminal_input(&mut self, ui: &egui::Ui) {
         let events = ui.ctx().input(|i| i.events.clone());
         for event in events {
             match event {
                 egui::Event::Text(text) => {
-                    let filtered: String = text
-                        .chars()
-                        .filter(|c| !c.is_control() || *c == '\t')
-                        .collect();
-                    if !filtered.is_empty() {
-                        self.insert_text(&filtered);
-                        self.completion_index = None;
-                        self.completion_visible = false;
+                    if !text.is_empty() {
+                        self.ssh_send_raw(text.into_bytes());
                     }
                 }
                 egui::Event::Paste(text) => {
-                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-                    if !filtered.is_empty() {
-                        self.insert_text(&filtered);
-                        self.completion_index = None;
-                        self.completion_visible = false;
+                    if !text.is_empty() {
+                        self.ssh_send_raw(text.into_bytes());
                     }
                 }
                 egui::Event::Key {
@@ -953,374 +900,13 @@ impl App {
                     modifiers,
                     ..
                 } => {
-                    let handled = self.handle_key(key, modifiers);
-                    if handled {
-                        // 已处理
+                    if let Some(bytes) = key_sequence(key, modifiers) {
+                        self.ssh_send_raw(bytes);
                     }
                 }
                 _ => {}
             }
         }
-    }
-
-    fn handle_key(&mut self, key: Key, modifiers: egui::Modifiers) -> bool {
-        match key {
-            Key::Enter => {
-                if let Some(index) = self.completion_index {
-                    self.accept_completion(index);
-                } else {
-                    self.submit_line();
-                }
-                true
-            }
-            Key::Tab => {
-                if self.completion_visible && !self.completions.is_empty() {
-                    let len = self.completions.len().min(9);
-                    let next = match self.completion_index {
-                        Some(i) => (i + 1) % len,
-                        None => 0,
-                    };
-                    self.completion_index = Some(next);
-                } else {
-                    self.completion_visible = true;
-                    self.completion_index = None;
-                    self.update_completions();
-                    if self.completions.len() == 1 {
-                        self.accept_completion(0);
-                    } else if !self.completions.is_empty() {
-                        self.completion_index = Some(0);
-                    }
-                }
-                // egui 默认会把 Tab 用于切换控件焦点，这里确保焦点留在终端。
-                self.focus_terminal = 2;
-                true
-            }
-            Key::ArrowUp => {
-                if self.completion_visible && !self.completions.is_empty() {
-                    let len = self.completions.len().min(9);
-                    let next = match self.completion_index {
-                        None => len - 1,
-                        Some(0) => len - 1,
-                        Some(i) => i - 1,
-                    };
-                    self.completion_index = Some(next);
-                } else {
-                    self.history_previous();
-                }
-                true
-            }
-            Key::ArrowDown => {
-                if self.completion_visible && !self.completions.is_empty() {
-                    let len = self.completions.len().min(9);
-                    let next = match self.completion_index {
-                        Some(i) if i + 1 >= len => 0,
-                        Some(i) => i + 1,
-                        None => 0,
-                    };
-                    self.completion_index = Some(next);
-                } else {
-                    self.history_next();
-                }
-                true
-            }
-            Key::ArrowLeft => {
-                if !modifiers.ctrl {
-                    self.cursor_pos = prev_boundary(&self.ssh_input, self.cursor_pos);
-                    self.completion_index = None;
-                    self.completion_visible = false;
-                } else {
-                    self.cursor_pos = word_left(&self.ssh_input, self.cursor_pos);
-                    self.completion_index = None;
-                    self.completion_visible = false;
-                }
-                true
-            }
-            Key::ArrowRight => {
-                if !modifiers.ctrl {
-                    self.cursor_pos = next_boundary(&self.ssh_input, self.cursor_pos);
-                    self.completion_index = None;
-                    self.completion_visible = false;
-                } else {
-                    self.cursor_pos = word_right(&self.ssh_input, self.cursor_pos);
-                    self.completion_index = None;
-                    self.completion_visible = false;
-                }
-                true
-            }
-            Key::Home => {
-                self.cursor_pos = 0;
-                self.completion_index = None;
-                self.completion_visible = false;
-                true
-            }
-            Key::End => {
-                self.cursor_pos = self.ssh_input.len();
-                self.completion_index = None;
-                self.completion_visible = false;
-                true
-            }
-            Key::Backspace => {
-                if modifiers.ctrl {
-                    let start = word_left(&self.ssh_input, self.cursor_pos);
-                    self.ssh_input.replace_range(start..self.cursor_pos, "");
-                    self.cursor_pos = start;
-                } else if self.cursor_pos > 0 {
-                    let prev = prev_boundary(&self.ssh_input, self.cursor_pos);
-                    self.ssh_input.replace_range(prev..self.cursor_pos, "");
-                    self.cursor_pos = prev;
-                }
-                self.completion_index = None;
-                self.completion_visible = false;
-                true
-            }
-            Key::Delete => {
-                if self.cursor_pos < self.ssh_input.len() {
-                    let next = next_boundary(&self.ssh_input, self.cursor_pos);
-                    self.ssh_input.replace_range(self.cursor_pos..next, "");
-                }
-                self.completion_index = None;
-                self.completion_visible = false;
-                true
-            }
-            Key::Escape => {
-                self.completion_index = None;
-                self.completion_visible = false;
-                self.completions.clear();
-                true
-            }
-            Key::C if modifiers.ctrl => {
-                self.ssh_send_raw(vec![3]);
-                self.ssh_output.push_str("^C\n");
-                self.ssh_input.clear();
-                self.cursor_pos = 0;
-                self.completion_index = None;
-                self.completion_visible = false;
-                true
-            }
-            Key::L if modifiers.ctrl => {
-                self.ssh_output.clear();
-                self.cr_pending = false;
-                true
-            }
-            Key::U if modifiers.ctrl => {
-                self.ssh_input.clear();
-                self.cursor_pos = 0;
-                self.completion_index = None;
-                self.completion_visible = false;
-                true
-            }
-            Key::D if modifiers.ctrl => {
-                if self.ssh_input.is_empty() {
-                    self.ssh_send_raw(vec![4]);
-                } else {
-                    self.ssh_input.clear();
-                    self.cursor_pos = 0;
-                }
-                true
-            }
-            Key::V if modifiers.ctrl => false,
-            _ => false,
-        }
-    }
-
-    fn insert_text(&mut self, text: &str) {
-        let text = text.replace('\t', "    ");
-        self.ssh_input.insert_str(self.cursor_pos, &text);
-        self.cursor_pos += text.len();
-    }
-
-    fn accept_completion(&mut self, index: usize) {
-        let Some(item) = self.completions.get(index).cloned() else {
-            return;
-        };
-        let start = token_start(&self.ssh_input, self.cursor_pos);
-        self.ssh_input
-            .replace_range(start..self.cursor_pos, &item.insert);
-        self.cursor_pos = start + item.insert.len();
-        self.completion_index = None;
-        self.completion_visible = false;
-        self.completions.clear();
-    }
-
-    fn history_previous(&mut self) {
-        if self.history.is_empty() {
-            return;
-        }
-        let index = match self.history_index {
-            None => self.history.len() - 1,
-            Some(0) => 0,
-            Some(i) => i - 1,
-        };
-        self.history_index = Some(index);
-        self.ssh_input = self.history[index].clone();
-        self.cursor_pos = self.ssh_input.len();
-        self.completion_index = None;
-        self.completion_visible = false;
-    }
-
-    fn history_next(&mut self) {
-        let Some(index) = self.history_index else {
-            return;
-        };
-        if index + 1 >= self.history.len() {
-            self.history_index = None;
-            self.ssh_input.clear();
-            self.cursor_pos = 0;
-        } else {
-            self.history_index = Some(index + 1);
-            self.ssh_input = self.history[index + 1].clone();
-            self.cursor_pos = self.ssh_input.len();
-        }
-        self.completion_index = None;
-        self.completion_visible = false;
-    }
-
-    fn submit_line(&mut self) {
-        let line = self.ssh_input.clone();
-        self.ssh_input.clear();
-        self.cursor_pos = 0;
-        self.completion_index = None;
-        self.completion_visible = false;
-        self.completions.clear();
-        self.history_index = None;
-
-        if !self.ssh_connected {
-            self.ssh_status = "未连接，请先连接 SSH".into();
-            return;
-        }
-        if !self.ssh_output.is_empty() && !self.ssh_output.ends_with('\n') {
-            self.ssh_output.push('\n');
-        }
-        if !line.trim().is_empty() {
-            self.ssh_output.push_str(&format!("$ {line}\n"));
-            self.history.push(line.clone());
-            if self.history.len() > 200 {
-                self.history.remove(0);
-            }
-        }
-        if line.trim() == "clear" {
-            self.ssh_output.clear();
-            self.cr_pending = false;
-            return;
-        }
-        self.ssh_send_raw(format!("{line}\n").into_bytes());
-    }
-
-    fn update_completions(&mut self) {
-        self.completions.clear();
-        if self.cursor_pos != self.ssh_input.len() {
-            return;
-        }
-        let start = token_start(&self.ssh_input, self.cursor_pos);
-        let token = self.ssh_input[start..self.cursor_pos].to_string();
-        let first_word = self.ssh_input[..start]
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_string();
-        let path_context =
-            token.contains('/') || (start > 0 && PATH_COMMANDS.contains(&first_word.as_str()));
-
-        if path_context {
-            self.path_completions(&token);
-        } else if !token.is_empty() {
-            self.command_completions(&token);
-        }
-        if let Some(index) = self.completion_index
-            && index >= self.completions.len()
-        {
-            self.completion_index = None;
-        }
-    }
-
-    fn command_completions(&mut self, token: &str) {
-        let mut seen = HashSet::new();
-        let mut items = Vec::new();
-        for command in COMMANDS {
-            if command.starts_with(token) && seen.insert(*command) {
-                items.push(Completion {
-                    display: (*command).to_string(),
-                    insert: format!("{command} "),
-                    is_dir: false,
-                });
-            }
-        }
-        for entry in self.history.iter().rev() {
-            if entry.starts_with(token) && seen.insert(entry.as_str()) {
-                items.push(Completion {
-                    display: entry.clone(),
-                    insert: entry.clone(),
-                    is_dir: false,
-                });
-            }
-            if items.len() >= 40 {
-                break;
-            }
-        }
-        items.truncate(20);
-        self.completions = items;
-    }
-
-    fn path_completions(&mut self, token: &str) {
-        let display_dir = match token.rsplit_once('/') {
-            Some((dir, _)) => format!("{dir}/"),
-            None => String::new(),
-        };
-        let name_prefix = token.rsplit('/').next().unwrap_or(token).to_string();
-        let list_path = if display_dir.starts_with("~/") || display_dir.is_empty() {
-            ".".to_string()
-        } else {
-            let trimmed = display_dir.trim_end_matches('/');
-            if trimmed.is_empty() {
-                "/".to_string()
-            } else {
-                trimmed.to_string()
-            }
-        };
-        let display_insert_dir = if display_dir.is_empty() {
-            String::new()
-        } else {
-            display_dir.clone()
-        };
-
-        let entries: Vec<RemoteEntry> = if self.completion_dir == list_path {
-            self.completion_entries.clone()
-        } else if self.sftp_path == list_path && !self.sftp_entries.is_empty() {
-            self.sftp_entries.clone()
-        } else {
-            if self.completion_list_id.is_none() {
-                let id = self.next_id();
-                self.completion_list_id = Some(id);
-                self.completion_dir = list_path.clone();
-                self.completion_entries.clear();
-                self.sftp_send(SftpRequest::List {
-                    id,
-                    path: list_path,
-                });
-            }
-            return;
-        };
-
-        let mut items = Vec::new();
-        for entry in entries {
-            if !entry.name.starts_with(&name_prefix) {
-                continue;
-            }
-            if entry.name.starts_with('.') && !name_prefix.starts_with('.') {
-                continue;
-            }
-            let suffix = if entry.is_dir { "/" } else { "" };
-            items.push(Completion {
-                display: format!("{}{}{}", display_insert_dir, entry.name, suffix),
-                insert: format!("{}{}{}", display_insert_dir, entry.name, suffix),
-                is_dir: entry.is_dir,
-            });
-            if items.len() >= 30 {
-                break;
-            }
-        }
-        items.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.display.cmp(&b.display)));
-        self.completions = items;
     }
 
     // ---------------- SFTP ----------------
@@ -1874,6 +1460,117 @@ fn append_hex(output: &mut String, data: &[u8]) {
     if !data.is_empty() {
         output.push('\n');
     }
+}
+
+fn vt_color(color: vt100::Color, default: Color32) -> Color32 {
+    match color {
+        vt100::Color::Default => default,
+        vt100::Color::Idx(index) => ansi256_color(index),
+        vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+fn ansi256_color(index: u8) -> Color32 {
+    const BASE: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (205, 0, 0),
+        (0, 205, 0),
+        (205, 205, 0),
+        (0, 0, 238),
+        (205, 0, 205),
+        (0, 205, 205),
+        (229, 229, 229),
+        (127, 127, 127),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (92, 92, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    if let Some((r, g, b)) = BASE.get(index as usize) {
+        return Color32::from_rgb(*r, *g, *b);
+    }
+    if (16..=231).contains(&index) {
+        let n = index - 16;
+        let levels = [0u8, 95, 135, 175, 215, 255];
+        let r = levels[(n / 36) as usize];
+        let g = levels[((n / 6) % 6) as usize];
+        let b = levels[(n % 6) as usize];
+        return Color32::from_rgb(r, g, b);
+    }
+    let gray = 8 + (index.saturating_sub(232)) * 10;
+    Color32::from_rgb(gray, gray, gray)
+}
+
+fn key_sequence(key: Key, modifiers: egui::Modifiers) -> Option<Vec<u8>> {
+    let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
+    if ctrl {
+        let code = match key {
+            Key::A => 1,
+            Key::B => 2,
+            Key::C => 3,
+            Key::D => 4,
+            Key::E => 5,
+            Key::F => 6,
+            Key::G => 7,
+            Key::H => 8,
+            Key::I => 9,
+            Key::J => 10,
+            Key::K => 11,
+            Key::L => 12,
+            Key::M => 13,
+            Key::N => 14,
+            Key::O => 15,
+            Key::P => 16,
+            Key::Q => 17,
+            Key::R => 18,
+            Key::S => 19,
+            Key::T => 20,
+            Key::U => 21,
+            Key::V => 22,
+            Key::W => 23,
+            Key::X => 24,
+            Key::Y => 25,
+            Key::Z => 26,
+            Key::Space => 0,
+            Key::Backslash => 28,
+            Key::CloseBracket => 29,
+            _ => return None,
+        };
+        return Some(vec![code]);
+    }
+    let seq: &[u8] = match key {
+        Key::Enter => b"\r",
+        Key::Backspace => b"\x7f",
+        Key::Tab => b"\t",
+        Key::Escape => b"\x1b",
+        Key::ArrowUp => b"\x1b[A",
+        Key::ArrowDown => b"\x1b[B",
+        Key::ArrowRight => b"\x1b[C",
+        Key::ArrowLeft => b"\x1b[D",
+        Key::Home => b"\x1b[H",
+        Key::End => b"\x1b[F",
+        Key::Delete => b"\x1b[3~",
+        Key::Insert => b"\x1b[2~",
+        Key::PageUp => b"\x1b[5~",
+        Key::PageDown => b"\x1b[6~",
+        Key::F1 => b"\x1bOP",
+        Key::F2 => b"\x1bOQ",
+        Key::F3 => b"\x1bOR",
+        Key::F4 => b"\x1bOS",
+        Key::F5 => b"\x1b[15~",
+        Key::F6 => b"\x1b[17~",
+        Key::F7 => b"\x1b[18~",
+        Key::F8 => b"\x1b[19~",
+        Key::F9 => b"\x1b[20~",
+        Key::F10 => b"\x1b[21~",
+        Key::F11 => b"\x1b[23~",
+        Key::F12 => b"\x1b[24~",
+        _ => return None,
+    };
+    Some(seq.to_vec())
 }
 
 fn format_size(size: u64) -> String {

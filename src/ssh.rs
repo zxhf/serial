@@ -83,7 +83,7 @@ pub enum SftpEvent {
 #[derive(Debug)]
 pub enum SshEvent {
     Status(String),
-    Output(String),
+    Output(Vec<u8>),
     Sftp(SftpEvent),
     Disconnected,
 }
@@ -91,6 +91,7 @@ pub enum SshEvent {
 #[derive(Debug)]
 pub enum SshCommand {
     Write(Vec<u8>),
+    Resize { cols: u32, rows: u32 },
     Sftp(SftpRequest),
     Disconnect,
 }
@@ -193,55 +194,20 @@ async fn run(
 
     let mut channel = session.channel_open_session().await?;
     channel
-        .request_pty(true, "xterm-256color", 160, 48, 0, 0, &[])
+        .request_pty(true, "xterm-256color", 120, 36, 0, 0, &[])
         .await?;
     channel.request_shell(true).await?;
     let mut writer = channel.make_writer();
 
-    // 关闭远端回显与提示符，并输出唯一就绪标记。
-    // 标记使用八进制转义，避免初始化命令行本身被回显时误匹配。
-    let init = b"stty -echo 2>/dev/null; if command -v unsetopt >/dev/null 2>&1; then unsetopt zle 2>/dev/null; fi; set +o emacs 2>/dev/null; set +o vi 2>/dev/null; export PS1='' PS2=''; unset PROMPT_COMMAND; printf '\\137\\137\\123\\123\\103\\117\\115\\137\\122\\105\\101\\104\\131\\137\\137\\n'\n";
-    writer.write_all(init).await?;
-    writer.flush().await?;
-    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let mut ready = false;
-    let mut pending = String::new();
-
     let _ = events.send(SshEvent::Status("已连接".into()));
-    let _ = events.send(SshEvent::Output("\x1b[2J".into()));
 
     loop {
         tokio::select! {
             message = channel.wait() => {
                 match message {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        if data.is_empty() {
-                            continue;
-                        }
-                        let mut text = String::from_utf8_lossy(&data).into_owned();
-                        if !ready {
-                            pending.push_str(&text);
-                            if let Some(position) = pending.find("__SSCOM_READY__") {
-                                ready = true;
-                                text = pending[position + "__SSCOM_READY__".len()..].to_string();
-                                pending.clear();
-                                text = text.trim_start_matches(['\r', '\n']).to_string();
-                            } else if tokio::time::Instant::now() >= ready_deadline {
-                                ready = true;
-                                text = std::mem::take(&mut pending);
-                            } else {
-                                if pending.len() > 8192 {
-                                    let mut cut = pending.len() - 64;
-                                    while cut < pending.len() && !pending.is_char_boundary(cut) {
-                                        cut += 1;
-                                    }
-                                    pending.drain(..cut);
-                                }
-                                continue;
-                            }
-                        }
-                        if !text.is_empty()
-                            && events.send(SshEvent::Output(text)).is_err()
+                        if !data.is_empty()
+                            && events.send(SshEvent::Output(data.to_vec())).is_err()
                         {
                             return Ok(());
                         }
@@ -259,6 +225,9 @@ async fn run(
                     Some(SshCommand::Write(bytes)) => {
                         writer.write_all(&bytes).await.context("写入 SSH 通道失败")?;
                         writer.flush().await?;
+                    }
+                    Some(SshCommand::Resize { cols, rows }) => {
+                        let _ = channel.window_change(cols, rows, 0, 0).await;
                     }
                     Some(SshCommand::Sftp(request)) => {
                         tokio::spawn(handle_sftp(config.clone(), events.clone(), request));
