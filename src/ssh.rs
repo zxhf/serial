@@ -132,7 +132,9 @@ pub fn spawn(config: SshConfig, events: Sender<SshEvent>) -> SshHandle {
 
 async fn connect_session(config: &SshConfig) -> Result<Handle<ClientHandler>> {
     let ssh_config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(120)),
+        inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
         nodelay: true,
         ..Default::default()
     });

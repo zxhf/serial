@@ -10,120 +10,21 @@ use std::time::Duration;
 
 const TERM_COLS: u16 = 120;
 const TERM_ROWS: u16 = 36;
+const TERM_SCROLLBACK: usize = 5000;
 const TERM_FONT_SIZE: f32 = 13.0;
-
-const COMMANDS: &[&str] = &[
-    "ls",
-    "cd",
-    "pwd",
-    "cat",
-    "cp",
-    "mv",
-    "rm",
-    "mkdir",
-    "rmdir",
-    "touch",
-    "echo",
-    "grep",
-    "find",
-    "chmod",
-    "chown",
-    "tar",
-    "unzip",
-    "zip",
-    "gzip",
-    "ps",
-    "top",
-    "htop",
-    "kill",
-    "killall",
-    "df",
-    "du",
-    "free",
-    "uname",
-    "whoami",
-    "id",
-    "hostname",
-    "hostnamectl",
-    "date",
-    "uptime",
-    "systemctl",
-    "journalctl",
-    "service",
-    "apt",
-    "apt-get",
-    "yum",
-    "dnf",
-    "docker",
-    "docker-compose",
-    "git",
-    "vim",
-    "vi",
-    "nano",
-    "less",
-    "more",
-    "head",
-    "tail",
-    "wc",
-    "sort",
-    "uniq",
-    "awk",
-    "sed",
-    "wget",
-    "curl",
-    "ping",
-    "ifconfig",
-    "ip",
-    "netstat",
-    "ss",
-    "route",
-    "reboot",
-    "shutdown",
-    "poweroff",
-    "exit",
-    "logout",
-    "clear",
-    "history",
-    "env",
-    "export",
-    "source",
-    "ssh",
-    "scp",
-    "rsync",
-    "python3",
-    "python",
-    "node",
-    "java",
-    "make",
-    "cargo",
-    "mount",
-    "umount",
-    "lsblk",
-    "fdisk",
-    "useradd",
-    "passwd",
-    "crontab",
-    "nload",
-    "iftop",
-];
-
-const PATH_COMMANDS: &[&str] = &[
-    "cd", "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "chmod", "chown", "tar",
-    "unzip", "zip", "vim", "vi", "nano", "less", "more", "head", "tail", "find", "scp", "rsync",
-    "du", "stat", "file", "grep", "source", "python3", "python",
-];
+const TERM_BG: Color32 = Color32::from_rgb(12, 14, 18);
+const TERM_FG: Color32 = Color32::from_rgb(214, 222, 232);
+const TERM_EVENT_FILTER: egui::EventFilter = egui::EventFilter {
+    tab: true,
+    horizontal_arrows: true,
+    vertical_arrows: true,
+    escape: true,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Serial,
     Ssh,
-}
-
-#[derive(Clone)]
-struct Completion {
-    display: String,
-    insert: String,
-    is_dir: bool,
 }
 
 pub struct App {
@@ -154,11 +55,7 @@ pub struct App {
     focus_terminal: u8,
     last_term_size: (u16, u16),
     term_scrollback: usize,
-
-    // 远端目录补全缓存（供 SFTP 面板复用）
-    completion_list_id: Option<u64>,
-    completion_dir: String,
-    completion_entries: Vec<RemoteEntry>,
+    term_scroll_accum: f32,
 
     // SFTP
     sftp_path: String,
@@ -212,11 +109,9 @@ impl App {
             term: vt100::Parser::new(TERM_ROWS, TERM_COLS, 5000),
             terminal_focus: false,
             focus_terminal: 0,
-            last_term_size: (TERM_COLS, TERM_ROWS),
+            last_term_size: (0, 0),
             term_scrollback: 0,
-            completion_list_id: None,
-            completion_dir: String::new(),
-            completion_entries: Vec::new(),
+            term_scroll_accum: 0.0,
             sftp_path: "/".into(),
             sftp_entries: Vec::new(),
             sftp_busy: None,
@@ -292,9 +187,19 @@ impl App {
                     if msg == "已连接" {
                         self.ssh_connected = true;
                         self.focus_terminal = 3;
-                        self.term =
-                            vt100::Parser::new(self.last_term_size.1, self.last_term_size.0, 5000);
+                        self.term = vt100::Parser::new(
+                            self.last_term_size.1.max(TERM_ROWS),
+                            self.last_term_size.0.max(TERM_COLS),
+                            TERM_SCROLLBACK,
+                        );
+                        self.term_scrollback = 0;
                         self.request_list(".".into());
+                        self.ssh_handle.as_ref().inspect(|h| {
+                            h.send(SshCommand::Resize {
+                                cols: self.last_term_size.0 as u32,
+                                rows: self.last_term_size.1 as u32,
+                            })
+                        });
                     } else if msg == "已断开" || msg == "连接已关闭" || msg.starts_with("连接失败")
                     {
                         self.ssh_connected = false;
@@ -322,19 +227,12 @@ impl App {
     fn handle_sftp_event(&mut self, event: SftpEvent) {
         match event {
             SftpEvent::Listed { id, path, entries } => {
-                if self.completion_list_id == Some(id) {
-                    self.completion_list_id = None;
-                    self.completion_entries = entries.clone();
-                }
                 if self.sftp_busy == Some(id) {
                     self.sftp_busy = None;
                     self.sftp_path = path.clone();
                     self.sftp_entries = entries.clone();
                     self.sftp_selected = None;
                     self.sftp_error = None;
-                    if self.completion_dir == path {
-                        self.completion_entries = entries;
-                    }
                 }
             }
             SftpEvent::Progress {
@@ -365,10 +263,6 @@ impl App {
             SftpEvent::Failed { id, error } => {
                 if self.sftp_busy == Some(id) {
                     self.sftp_busy = None;
-                }
-                if self.completion_list_id == Some(id) {
-                    self.completion_list_id = None;
-                    self.completion_entries.clear();
                 }
                 self.sftp_progress = None;
                 self.sftp_error = Some(error);
@@ -703,26 +597,42 @@ impl App {
 
     fn terminal_ui(&mut self, ui: &mut egui::Ui) {
         let term_id = Id::new("ssh_terminal_area");
-        let area = ui.available_rect_before_wrap();
+        let mut area = ui.available_rect_before_wrap();
+        area.min.y += 2.0;
+        area.max.y -= 24.0;
         let response = ui.interact(area, term_id, Sense::click_and_drag());
         if response.clicked() || response.dragged() {
             ui.memory_mut(|m| m.request_focus(term_id));
-            self.terminal_focus = true;
             self.focus_terminal = 0;
         }
         if self.focus_terminal > 0 {
             ui.memory_mut(|m| m.request_focus(term_id));
             self.focus_terminal -= 1;
-            self.terminal_focus = true;
         }
-        let focused = ui.memory(|m| m.has_focus(term_id));
-        if let Some(other) = ui.memory(|m| m.focused())
-            && other != term_id
-        {
-            self.terminal_focus = false;
-        }
-        if focused {
-            self.terminal_focus = true;
+
+        // The terminal owns all editing/navigation keys while focused. egui must
+        // not turn Tab, arrows or Escape into focus changes.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                term_id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        self.terminal_focus = ui.memory(|m| m.has_focus(term_id));
+        if self.terminal_focus {
+            ui.memory_mut(|m| m.set_focus_lock_filter(term_id, TERM_EVENT_FILTER));
+            let cursor = pos2(area.left() + 10.0, area.top() + 10.0);
+            ui.ctx().output_mut(|output| {
+                output.ime = Some(egui::output::IMEOutput {
+                    rect: Rect::from_min_size(cursor, vec2(8.0, 18.0)),
+                    cursor_rect: Rect::from_min_size(cursor, vec2(1.0, 18.0)),
+                });
+            });
         }
 
         let char_w = ui
@@ -735,44 +645,56 @@ impl App {
             .size()
             .x
             .max(6.0);
-        let line_h = TERM_FONT_SIZE + 5.0;
-        let cols = ((area.width() - 16.0) / char_w).floor().clamp(20.0, 400.0) as u16;
-        let rows = ((area.height() - 30.0) / line_h).floor().clamp(5.0, 200.0) as u16;
+        let line_h = TERM_FONT_SIZE + 4.0;
+        let cols = ((area.width() - 20.0) / char_w).floor().clamp(20.0, 400.0) as u16;
+        let rows = ((area.height() - 16.0) / line_h).floor().clamp(5.0, 200.0) as u16;
         let size = (cols, rows);
         if size != self.last_term_size {
             self.last_term_size = size;
             self.term.set_size(rows, cols);
+            self.term_scrollback = 0;
             if self.ssh_connected {
-                self.ssh_handle.as_ref().inspect(|h| {
-                    h.send(SshCommand::Resize {
-                        cols: cols as u32,
-                        rows: rows as u32,
-                    })
-                });
+                self.send_terminal_resize(cols, rows);
             }
         }
 
-        if self.terminal_focus {
-            self.handle_terminal_input(ui);
+        if response.hovered() {
+            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll.abs() >= 0.1 {
+                self.term_scroll_accum += scroll;
+                let lines = (self.term_scroll_accum.abs() / line_h) as usize;
+                if lines > 0 {
+                    let direction = self.term_scroll_accum.signum();
+                    self.term_scroll_accum -= direction * lines as f32 * line_h;
+                    self.scroll_terminal(lines, direction > 0.0);
+                }
+            }
         }
 
+        let grid_rect = Rect::from_min_size(
+            pos2(area.left(), area.top()),
+            vec2(
+                area.width(),
+                (rows as f32 * line_h + 12.0).min(area.height()),
+            ),
+        );
         egui::Frame::new()
-            .fill(Color32::from_rgb(12, 14, 18))
-            .inner_margin(egui::Margin::same(6))
+            .fill(TERM_BG)
+            .inner_margin(egui::Margin::symmetric(6, 4))
             .show(ui, |ui| {
-                self.draw_terminal_grid(ui, char_w, line_h, cols, rows);
+                self.draw_terminal_grid(ui, grid_rect, char_w, line_h, cols, rows);
             });
 
         ui.horizontal(|ui| {
             ui.small(
                 RichText::new(
-                    "完整交互终端：直接输入；vi/vim/top/less 与方向键、Tab 均发给远端 · 滚轮查看历史",
+                    "完整远端终端 · Tab/方向键/Ctrl 组合键直接发送 · Ctrl+Shift+C 复制 · Ctrl+Shift+V 粘贴 · 滚轮回看",
                 )
                 .color(Color32::from_gray(110)),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let hint = if self.ssh_connected {
-                    format!("已连接  {cols}×{rows}")
+                    format!("已连接  {cols}×{rows}  xterm-256color")
                 } else {
                     "未连接".into()
                 };
@@ -786,112 +708,151 @@ impl App {
         });
     }
 
+    fn send_terminal_resize(&self, cols: u16, rows: u16) {
+        if let Some(handle) = &self.ssh_handle {
+            handle.send(SshCommand::Resize {
+                cols: u32::from(cols),
+                rows: u32::from(rows),
+            });
+        }
+    }
+
     fn draw_terminal_grid(
         &mut self,
         ui: &mut egui::Ui,
+        grid_rect: Rect,
         char_w: f32,
         line_h: f32,
         cols: u16,
         rows: u16,
     ) {
-        let total_w = cols as f32 * char_w;
-        let total_h = rows as f32 * line_h;
-        let (rect, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), total_h.max(ui.available_height())),
-            Sense::hover(),
-        );
+        let (rect, _) = ui.allocate_exact_size(grid_rect.size(), Sense::hover());
         let painter = ui.painter().with_clip_rect(rect);
         let origin = pos2(rect.left() + 2.0, rect.top() + 2.0);
         let font = FontId::monospace(TERM_FONT_SIZE);
         let screen = self.term.screen();
         let (cursor_row, cursor_col) = screen.cursor_position();
+        let cursor_visible = self.ssh_connected
+            && self.term_scrollback == 0
+            && !screen.hide_cursor()
+            && cursor_row < rows
+            && cursor_col < cols;
+        let cursor_blink = (ui.ctx().input(|i| i.time) * 2.0) as i64 % 2 == 0;
 
         for row in 0..rows {
-            let mut col = 0u16;
-            while col < cols {
+            let y = origin.y + row as f32 * line_h;
+            for col in 0..cols {
                 let Some(cell) = screen.cell(row, col) else {
-                    break;
+                    continue;
                 };
                 if cell.is_wide_continuation() {
-                    col += 1;
                     continue;
                 }
-                let ch = cell.contents();
-                if ch.is_empty() || ch == " " {
-                    col += 1;
-                    continue;
-                }
-                let fg = vt_color(cell.fgcolor(), Color32::from_rgb(214, 222, 232));
-                let bg = vt_color(cell.bgcolor(), Color32::from_rgb(12, 14, 18));
-                let (fg, bg) = if cell.inverse() { (bg, fg) } else { (fg, bg) };
                 let x = origin.x + col as f32 * char_w;
-                let y = origin.y + row as f32 * line_h;
-                if bg != Color32::from_rgb(12, 14, 18) {
+                let width = if cell.is_wide() { 2.0 } else { 1.0 } * char_w;
+                let fg = vt_color(cell.fgcolor(), TERM_FG);
+                let bg = vt_color(cell.bgcolor(), TERM_BG);
+                let (mut fg, mut bg) = if cell.inverse() { (bg, fg) } else { (fg, bg) };
+                let is_cursor = cursor_visible && row == cursor_row && col == cursor_col;
+                if is_cursor && self.terminal_focus && cursor_blink {
+                    std::mem::swap(&mut fg, &mut bg);
+                    if bg == TERM_BG {
+                        bg = Color32::from_rgb(190, 215, 245);
+                        fg = TERM_BG;
+                    }
+                } else if is_cursor && self.terminal_focus {
+                    // Keep an outline during the off phase of the blink.
+                    painter.rect_stroke(
+                        Rect::from_min_size(pos2(x, y + 1.0), vec2(width, line_h - 2.0)),
+                        0.0,
+                        egui::Stroke::new(1.0, Color32::from_rgb(190, 215, 245)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if bg != TERM_BG {
                     painter.rect_filled(
-                        Rect::from_min_size(pos2(x, y), vec2(char_w, line_h)),
+                        Rect::from_min_size(pos2(x, y), vec2(width, line_h)),
                         0.0,
                         bg,
                     );
                 }
-                let color = if cell.bold() {
-                    Color32::from_rgb(
-                        fg.r().saturating_add(25),
-                        fg.g().saturating_add(25),
-                        fg.b().saturating_add(25),
-                    )
-                } else {
-                    fg
-                };
-                painter.text(
-                    pos2(x, y + 1.0),
-                    egui::Align2::LEFT_TOP,
-                    ch,
-                    font.clone(),
-                    color,
-                );
-                if cell.underline() {
-                    painter.line_segment(
-                        [
-                            pos2(x, y + line_h - 2.0),
-                            pos2(x + char_w, y + line_h - 2.0),
-                        ],
-                        egui::Stroke::new(1.0, color),
+                let ch = cell.contents();
+                if !ch.is_empty() && ch != " " {
+                    let color = if cell.bold() {
+                        Color32::from_rgb(
+                            fg.r().saturating_add(25),
+                            fg.g().saturating_add(25),
+                            fg.b().saturating_add(25),
+                        )
+                    } else {
+                        fg
+                    };
+                    painter.text(
+                        pos2(x, y + 1.0),
+                        egui::Align2::LEFT_TOP,
+                        ch,
+                        font.clone(),
+                        color,
                     );
                 }
-                col += if cell.is_wide() { 2 } else { 1 };
+                if cell.underline() {
+                    painter.line_segment(
+                        [pos2(x, y + line_h - 2.0), pos2(x + width, y + line_h - 2.0)],
+                        egui::Stroke::new(1.0, fg),
+                    );
+                }
             }
-        }
-
-        if self.terminal_focus
-            && self.ssh_connected
-            && self.term_scrollback == 0
-            && (ui.ctx().input(|i| i.time) * 2.0) as i64 % 2 == 0
-            && cursor_row < rows
-            && cursor_col < cols
-        {
-            let x = origin.x + cursor_col as f32 * char_w;
-            let y = origin.y + cursor_row as f32 * line_h;
-            painter.rect_filled(
-                Rect::from_min_size(pos2(x, y + 1.0), vec2(char_w.max(7.0), line_h - 2.0)),
-                0.0,
-                Color32::from_rgb(190, 215, 245),
-            );
         }
     }
 
-    fn handle_terminal_input(&mut self, ui: &egui::Ui) {
-        let events = ui.ctx().input(|i| i.events.clone());
-        for event in events {
+    fn capture_terminal_input(
+        &mut self,
+        ctx: &egui::Context,
+        modifiers: egui::Modifiers,
+        events: &mut Vec<egui::Event>,
+    ) {
+        if !self.ssh_connected {
+            return;
+        }
+        let application_cursor = self.term.screen().application_cursor();
+        let mut output = Vec::with_capacity(events.len());
+        for event in events.drain(..) {
             match event {
                 egui::Event::Text(text) => {
-                    if !text.is_empty() {
+                    // Alt+letter is emitted both as text and as a key event. Let
+                    // the key mapper produce the ESC prefix exactly once.
+                    if !text.is_empty() && !modifiers.alt && !modifiers.ctrl && !modifiers.command {
                         self.ssh_send_raw(text.into_bytes());
+                        self.reset_scrollback();
                     }
                 }
-                egui::Event::Paste(text) => {
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
                     if !text.is_empty() {
                         self.ssh_send_raw(text.into_bytes());
+                        self.reset_scrollback();
                     }
+                }
+                egui::Event::Ime(_) => {}
+                egui::Event::Paste(text) => {
+                    if modifiers.shift {
+                        self.paste_remote(text);
+                    } else {
+                        // Ctrl+V (and Cmd+V on macOS) must remain a terminal
+                        // control key; Ctrl+Shift+V is the paste shortcut.
+                        self.ssh_send_raw(vec![22]);
+                    }
+                }
+                egui::Event::Copy => {
+                    if modifiers.shift {
+                        self.copy_screen(ctx);
+                    } else {
+                        self.ssh_send_raw(vec![3]);
+                        self.reset_scrollback();
+                    }
+                }
+                egui::Event::Cut => {
+                    self.ssh_send_raw(vec![24]);
+                    self.reset_scrollback();
                 }
                 egui::Event::Key {
                     key,
@@ -899,12 +860,88 @@ impl App {
                     modifiers,
                     ..
                 } => {
-                    if let Some(bytes) = key_sequence(key, modifiers) {
+                    if modifiers.shift
+                        && !modifiers.ctrl
+                        && !modifiers.alt
+                        && matches!(key, Key::PageUp | Key::PageDown)
+                    {
+                        let rows = self.last_term_size.1.max(1) as usize / 2;
+                        self.scroll_terminal(rows, key == Key::PageUp);
+                    } else if let Some(bytes) = key_sequence(key, modifiers, application_cursor) {
                         self.ssh_send_raw(bytes);
+                        self.reset_scrollback();
                     }
                 }
-                _ => {}
+                egui::Event::Key { .. } => {}
+                _ => output.push(event),
             }
+        }
+        *events = output;
+    }
+
+    fn scroll_terminal(&mut self, lines: usize, up: bool) {
+        if lines == 0 || self.term.screen().alternate_screen() {
+            return;
+        }
+        let next = if up {
+            self.term_scrollback.saturating_add(lines)
+        } else {
+            self.term_scrollback.saturating_sub(lines)
+        }
+        .min(TERM_SCROLLBACK);
+        self.term.set_scrollback(next);
+        self.term_scrollback = self.term.screen().scrollback();
+    }
+
+    fn reset_scrollback(&mut self) {
+        if self.term_scrollback != 0 {
+            self.term_scrollback = 0;
+            self.term.set_scrollback(0);
+        }
+    }
+
+    fn paste_remote(&self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if self.term.screen().bracketed_paste() {
+            let mut bytes = b"\x1b[200~".to_vec();
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.extend_from_slice(b"\x1b[201~");
+            self.ssh_send_raw(bytes);
+        } else {
+            self.ssh_send_raw(text.into_bytes());
+        }
+    }
+
+    fn copy_screen(&self, ctx: &egui::Context) {
+        let screen = self.term.screen();
+        let (rows, cols) = screen.size();
+        let mut text = String::new();
+        for row in 0..rows {
+            let mut line = String::new();
+            for col in 0..cols {
+                if let Some(cell) = screen.cell(row, col) {
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let contents = cell.contents();
+                    if contents.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(&contents);
+                    }
+                }
+            }
+            let trimmed = line.trim_end();
+            if !trimmed.is_empty() || row + 1 < rows {
+                text.push_str(trimmed);
+                text.push('\n');
+            }
+        }
+        if !text.trim().is_empty() {
+            ctx.copy_text(text);
         }
     }
 
@@ -1184,6 +1221,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let terminal_focused = ctx.memory(|m| m.has_focus(Id::new("ssh_terminal_area")));
+        if self.tab == Tab::Ssh && terminal_focused && self.ssh_connected {
+            self.capture_terminal_input(ctx, raw_input.modifiers, &mut raw_input.events);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_serial();
         self.poll_ssh();
@@ -1295,160 +1339,6 @@ fn floor_char_boundary(s: &str, mut index: usize) -> usize {
     index
 }
 
-fn prev_boundary(s: &str, pos: usize) -> usize {
-    if pos == 0 {
-        return 0;
-    }
-    let mut index = pos - 1;
-    while !s.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn next_boundary(s: &str, pos: usize) -> usize {
-    if pos >= s.len() {
-        return s.len();
-    }
-    let mut index = pos + 1;
-    while index < s.len() && !s.is_char_boundary(index) {
-        index += 1;
-    }
-    index.min(s.len())
-}
-
-fn word_left(s: &str, pos: usize) -> usize {
-    let mut index = pos;
-    let bytes = s.as_bytes();
-    while index > 0 && bytes[index - 1].is_ascii_whitespace() {
-        index -= 1;
-    }
-    while index > 0 && !bytes[index - 1].is_ascii_whitespace() {
-        index -= 1;
-    }
-    index
-}
-
-fn word_right(s: &str, pos: usize) -> usize {
-    let mut index = pos;
-    let bytes = s.as_bytes();
-    while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    index
-}
-
-fn token_start(s: &str, cursor: usize) -> usize {
-    let mut start = cursor;
-    for (index, ch) in s[..cursor].char_indices().rev() {
-        if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '`') {
-            break;
-        }
-        start = index;
-    }
-    start
-}
-
-#[cfg(test)]
-fn common_prefix(items: &[String]) -> String {
-    if items.is_empty() {
-        return String::new();
-    }
-    let mut prefix: Vec<char> = items[0].chars().collect();
-    for item in &items[1..] {
-        let chars: Vec<char> = item.chars().collect();
-        let mut len = 0;
-        while len < prefix.len() && len < chars.len() && prefix[len] == chars[len] {
-            len += 1;
-        }
-        prefix.truncate(len);
-        if prefix.is_empty() {
-            break;
-        }
-    }
-    prefix.into_iter().collect()
-}
-
-fn clear_last_line(output: &mut String) {
-    if let Some(index) = output.rfind('\n') {
-        output.truncate(index + 1);
-    } else {
-        output.clear();
-    }
-}
-
-fn apply_terminal_text(output: &mut String, cr_pending: &mut bool, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '\r' => *cr_pending = true,
-            '\n' => {
-                *cr_pending = false;
-                output.push('\n');
-            }
-            '\x08' => {
-                if *cr_pending {
-                    *cr_pending = false;
-                    clear_last_line(output);
-                }
-                output.pop();
-            }
-            '\t' => {
-                if *cr_pending {
-                    *cr_pending = false;
-                    clear_last_line(output);
-                }
-                output.push_str("    ");
-            }
-            ch if (ch as u32) < 0x20 => {}
-            ch => {
-                if *cr_pending {
-                    *cr_pending = false;
-                    clear_last_line(output);
-                }
-                output.push(ch);
-            }
-        }
-    }
-}
-
-fn strip_ansi(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.next() {
-                Some('[') => {
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    while let Some(next) = chars.next() {
-                        if next == '\x07' {
-                            break;
-                        }
-                        if next == '\x1b' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else if ch != '\x07' {
-            output.push(ch);
-        }
-    }
-    output
-}
-
 fn append_hex(output: &mut String, data: &[u8]) {
     for (index, byte) in data.iter().enumerate() {
         if index % 16 == 0 && !output.is_empty() && !output.ends_with('\n') {
@@ -1503,73 +1393,220 @@ fn ansi256_color(index: u8) -> Color32 {
     Color32::from_rgb(gray, gray, gray)
 }
 
-fn key_sequence(key: Key, modifiers: egui::Modifiers) -> Option<Vec<u8>> {
-    let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.shift;
+fn key_sequence(key: Key, modifiers: egui::Modifiers, application_cursor: bool) -> Option<Vec<u8>> {
+    let alt = modifiers.alt;
+    let ctrl = modifiers.ctrl || modifiers.command;
+    let shift = modifiers.shift;
+
+    // Ctrl+letter is the classic C0 control byte. Ctrl+Shift+letter is mostly
+    // the same byte in a terminal; reserved clipboard chords are handled first.
     if ctrl {
         let code = match key {
-            Key::A => 1,
-            Key::B => 2,
-            Key::C => 3,
-            Key::D => 4,
-            Key::E => 5,
-            Key::F => 6,
-            Key::G => 7,
-            Key::H => 8,
-            Key::I => 9,
-            Key::J => 10,
-            Key::K => 11,
-            Key::L => 12,
-            Key::M => 13,
-            Key::N => 14,
-            Key::O => 15,
-            Key::P => 16,
-            Key::Q => 17,
-            Key::R => 18,
-            Key::S => 19,
-            Key::T => 20,
-            Key::U => 21,
-            Key::V => 22,
-            Key::W => 23,
-            Key::X => 24,
-            Key::Y => 25,
-            Key::Z => 26,
-            Key::Space => 0,
-            Key::Backslash => 28,
-            Key::CloseBracket => 29,
-            _ => return None,
+            Key::A => Some(1),
+            Key::B => Some(2),
+            Key::C => Some(3),
+            Key::D => Some(4),
+            Key::E => Some(5),
+            Key::F => Some(6),
+            Key::G => Some(7),
+            Key::H => Some(8),
+            Key::I | Key::Tab => Some(9),
+            Key::J => Some(10),
+            Key::K => Some(11),
+            Key::L => Some(12),
+            Key::M | Key::Enter => Some(13),
+            Key::N => Some(14),
+            Key::O => Some(15),
+            Key::P => Some(16),
+            Key::Q => Some(17),
+            Key::R => Some(18),
+            Key::S => Some(19),
+            Key::T => Some(20),
+            Key::U => Some(21),
+            Key::V => Some(22),
+            Key::W => Some(23),
+            Key::X => Some(24),
+            Key::Y => Some(25),
+            Key::Z => Some(26),
+            Key::Space => Some(0),
+            Key::OpenBracket => Some(27),
+            Key::Backslash => Some(28),
+            Key::CloseBracket => Some(29),
+            _ => None,
         };
-        return Some(vec![code]);
+        if let Some(code) = code {
+            // Ctrl+Alt+letter is commonly ESC then the control byte.
+            return Some(if alt { vec![0x1b, code] } else { vec![code] });
+        }
     }
-    let seq: &[u8] = match key {
-        Key::Enter => b"\r",
-        Key::Backspace => b"\x7f",
-        Key::Tab => b"\t",
-        Key::Escape => b"\x1b",
-        Key::ArrowUp => b"\x1b[A",
-        Key::ArrowDown => b"\x1b[B",
-        Key::ArrowRight => b"\x1b[C",
-        Key::ArrowLeft => b"\x1b[D",
-        Key::Home => b"\x1b[H",
-        Key::End => b"\x1b[F",
-        Key::Delete => b"\x1b[3~",
-        Key::Insert => b"\x1b[2~",
-        Key::PageUp => b"\x1b[5~",
-        Key::PageDown => b"\x1b[6~",
-        Key::F1 => b"\x1bOP",
-        Key::F2 => b"\x1bOQ",
-        Key::F3 => b"\x1bOR",
-        Key::F4 => b"\x1bOS",
-        Key::F5 => b"\x1b[15~",
-        Key::F6 => b"\x1b[17~",
-        Key::F7 => b"\x1b[18~",
-        Key::F8 => b"\x1b[19~",
-        Key::F9 => b"\x1b[20~",
-        Key::F10 => b"\x1b[21~",
-        Key::F11 => b"\x1b[23~",
-        Key::F12 => b"\x1b[24~",
+
+    // Alt+printable key: prefix the UTF-8 character with ESC. egui's Text event
+    // is suppressed whenever Alt is held, so this is the only sender.
+    if alt
+        && !ctrl
+        && let Some(ch) = key_char(key, shift)
+    {
+        let mut bytes = vec![0x1b];
+        bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        return Some(bytes);
+    }
+
+    let modifier = 1 + usize::from(shift) + 2 * usize::from(alt) + 4 * usize::from(ctrl);
+    let modify = |base: &str| -> Vec<u8> {
+        if modifier == 1 {
+            base.as_bytes().to_vec()
+        } else if let Some((prefix, final_byte)) = base.strip_prefix("\x1b[").and_then(|rest| {
+            rest.chars()
+                .last()
+                .map(|c| (&rest[..rest.len() - c.len_utf8()], c))
+        }) {
+            let prefix = if prefix.is_empty() { "1" } else { prefix };
+            format!("\x1b[{prefix};{modifier}{final_byte}").into_bytes()
+        } else {
+            // SS3 sequences (F1-F4, application cursor) use the same modifier
+            // convention but with CSI instead of SS3.
+            format!("\x1b[1;{modifier}{}", &base[base.len() - 1..]).into_bytes()
+        }
+    };
+
+    let seq: Vec<u8> = match key {
+        Key::Enter => b"\r".to_vec(),
+        Key::Backspace => {
+            if ctrl {
+                vec![8]
+            } else if alt {
+                b"\x1b\x7f".to_vec()
+            } else {
+                b"\x7f".to_vec()
+            }
+        }
+        Key::Tab if shift && !ctrl && !alt => b"\x1b[Z".to_vec(),
+        Key::Tab => b"\t".to_vec(),
+        Key::Escape => b"\x1b".to_vec(),
+        Key::ArrowUp => {
+            if ctrl || alt || shift {
+                modify("\x1b[A")
+            } else if application_cursor {
+                b"\x1bOA".to_vec()
+            } else {
+                b"\x1b[A".to_vec()
+            }
+        }
+        Key::ArrowDown => {
+            if ctrl || alt || shift {
+                modify("\x1b[B")
+            } else if application_cursor {
+                b"\x1bOB".to_vec()
+            } else {
+                b"\x1b[B".to_vec()
+            }
+        }
+        Key::ArrowRight => {
+            if ctrl || alt || shift {
+                modify("\x1b[C")
+            } else if application_cursor {
+                b"\x1bOC".to_vec()
+            } else {
+                b"\x1b[C".to_vec()
+            }
+        }
+        Key::ArrowLeft => {
+            if ctrl || alt || shift {
+                modify("\x1b[D")
+            } else if application_cursor {
+                b"\x1bOD".to_vec()
+            } else {
+                b"\x1b[D".to_vec()
+            }
+        }
+        Key::Home => {
+            if ctrl || alt || shift {
+                modify("\x1b[H")
+            } else {
+                b"\x1b[H".to_vec()
+            }
+        }
+        Key::End => {
+            if ctrl || alt || shift {
+                modify("\x1b[F")
+            } else {
+                b"\x1b[F".to_vec()
+            }
+        }
+        Key::Delete => modify("\x1b[3~"),
+        Key::Insert => modify("\x1b[2~"),
+        Key::PageUp => modify("\x1b[5~"),
+        Key::PageDown => modify("\x1b[6~"),
+        Key::F1 => b"\x1bOP".to_vec(),
+        Key::F2 => b"\x1bOQ".to_vec(),
+        Key::F3 => b"\x1bOR".to_vec(),
+        Key::F4 => b"\x1bOS".to_vec(),
+        Key::F5 => modify("\x1b[15~"),
+        Key::F6 => modify("\x1b[17~"),
+        Key::F7 => modify("\x1b[18~"),
+        Key::F8 => modify("\x1b[19~"),
+        Key::F9 => modify("\x1b[20~"),
+        Key::F10 => modify("\x1b[21~"),
+        Key::F11 => modify("\x1b[23~"),
+        Key::F12 => modify("\x1b[24~"),
         _ => return None,
     };
-    Some(seq.to_vec())
+    Some(seq)
+}
+
+fn key_char(key: Key, shift: bool) -> Option<char> {
+    let ch = match key {
+        Key::A => 'a',
+        Key::B => 'b',
+        Key::C => 'c',
+        Key::D => 'd',
+        Key::E => 'e',
+        Key::F => 'f',
+        Key::G => 'g',
+        Key::H => 'h',
+        Key::I => 'i',
+        Key::J => 'j',
+        Key::K => 'k',
+        Key::L => 'l',
+        Key::M => 'm',
+        Key::N => 'n',
+        Key::O => 'o',
+        Key::P => 'p',
+        Key::Q => 'q',
+        Key::R => 'r',
+        Key::S => 's',
+        Key::T => 't',
+        Key::U => 'u',
+        Key::V => 'v',
+        Key::W => 'w',
+        Key::X => 'x',
+        Key::Y => 'y',
+        Key::Z => 'z',
+        Key::Num0 => '0',
+        Key::Num1 => '1',
+        Key::Num2 => '2',
+        Key::Num3 => '3',
+        Key::Num4 => '4',
+        Key::Num5 => '5',
+        Key::Num6 => '6',
+        Key::Num7 => '7',
+        Key::Num8 => '8',
+        Key::Num9 => '9',
+        Key::Space => ' ',
+        Key::Minus => '-',
+        Key::Equals => '=',
+        Key::OpenBracket => '[',
+        Key::CloseBracket => ']',
+        Key::Backslash => '\\',
+        Key::Semicolon => ';',
+        Key::Quote => '\'',
+        Key::Backtick => '`',
+        Key::Comma => ',',
+        Key::Period => '.',
+        Key::Slash => '/',
+        _ => return None,
+    };
+    Some(if shift { ch.to_ascii_uppercase() } else { ch })
 }
 
 fn format_size(size: u64) -> String {
@@ -1615,36 +1652,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_backspace_and_cr() {
-        let mut out = String::new();
-        let mut cr = false;
-        apply_terminal_text(&mut out, &mut cr, "hello\r\n");
-        assert_eq!(out, "hello\n");
-        apply_terminal_text(&mut out, &mut cr, "p\x08pwd\n");
-        assert_eq!(out, "hello\npwd\n");
-        apply_terminal_text(&mut out, &mut cr, "abc\rXY");
-        assert_eq!(out, "hello\npwd\nXY");
+    fn terminal_control_keys_match_xterm() {
+        assert_eq!(
+            key_sequence(Key::C, egui::Modifiers::CTRL, false),
+            Some(vec![3])
+        );
+        assert_eq!(
+            key_sequence(Key::D, egui::Modifiers::CTRL, false),
+            Some(vec![4])
+        );
+        assert_eq!(
+            key_sequence(Key::Tab, egui::Modifiers::NONE, false),
+            Some(vec![9])
+        );
+        assert_eq!(
+            key_sequence(Key::Tab, egui::Modifiers::SHIFT, false),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            key_sequence(Key::ArrowUp, egui::Modifiers::NONE, false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            key_sequence(Key::ArrowUp, egui::Modifiers::NONE, true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            key_sequence(Key::ArrowRight, egui::Modifiers::CTRL, false),
+            Some(b"\x1b[1;5C".to_vec())
+        );
+        assert_eq!(
+            key_sequence(Key::A, egui::Modifiers::ALT, false),
+            Some(b"\x1ba".to_vec())
+        );
     }
 
     #[test]
-    fn ansi_stripping_keeps_controls() {
-        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m\r\n"), "red\r\n");
-        assert_eq!(strip_ansi("a\x1b[Kb"), "ab");
-    }
-
-    #[test]
-    fn token_and_prefix() {
-        assert_eq!(token_start("cd /root/do", 11), 3);
-        assert_eq!(token_start("ls", 2), 0);
-        let items = vec!["docker ".to_string(), "docker-compose ".to_string()];
-        assert_eq!(common_prefix(&items), "docker");
-    }
-
-    #[test]
-    fn boundary_helpers() {
-        assert_eq!(prev_boundary("abc", 2), 1);
-        assert_eq!(next_boundary("abc", 2), 3);
-        assert_eq!(prev_boundary("中文", "中文".len()), 3);
-        assert_eq!(next_boundary("中文", 0), 3);
+    fn vt100_handles_output_in_fragments() {
+        let mut parser = vt100::Parser::new(24, 80, 100);
+        parser.process(b"\x1b[31mhello ");
+        parser.process(b"world\x1b[0m\r\nsecond line");
+        assert!(parser.screen().contents().contains("hello world"));
+        assert!(parser.screen().contents().contains("second line"));
     }
 }
