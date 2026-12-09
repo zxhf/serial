@@ -4,8 +4,7 @@ use crate::ssh::{
     self, RemoteEntry, SftpEvent, SftpRequest, SshCommand, SshConfig, SshEvent, SshHandle,
 };
 use eframe::egui;
-use egui::{Align, Color32, FontId, Id, Key, Layout, Pos2, Rect, RichText, Sense, pos2, vec2};
-use std::collections::HashSet;
+use egui::{Align, Color32, FontId, Id, Key, Layout, Rect, RichText, Sense, pos2, vec2};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
