@@ -106,7 +106,7 @@ impl App {
             ssh_rx,
             ssh_status: "未连接".into(),
             ssh_connected: false,
-            term: vt100::Parser::new(TERM_ROWS, TERM_COLS, 5000),
+            term: vt100::Parser::new(TERM_ROWS, TERM_COLS, TERM_SCROLLBACK),
             terminal_focus: false,
             focus_terminal: 0,
             last_term_size: (0, 0),
@@ -593,7 +593,7 @@ impl App {
         let term_id = Id::new("ssh_terminal_area");
         let mut area = ui.available_rect_before_wrap();
         area.min.y += 2.0;
-        area.max.y -= 24.0;
+        area.max.y -= 22.0;
         let response = ui.interact(area, term_id, Sense::click_and_drag());
         if response.clicked() || response.dragged() {
             ui.memory_mut(|m| m.request_focus(term_id));
@@ -613,15 +613,6 @@ impl App {
         };
         ui.memory_mut(|m| m.set_focus_lock_filter(term_id, focus_filter));
         self.terminal_focus = ui.memory(|m| m.has_focus(term_id));
-        if self.terminal_focus {
-            let cursor = pos2(area.left() + 10.0, area.top() + 10.0);
-            ui.ctx().output_mut(|output| {
-                output.ime = Some(egui::output::IMEOutput {
-                    rect: Rect::from_min_size(cursor, vec2(8.0, 18.0)),
-                    cursor_rect: Rect::from_min_size(cursor, vec2(1.0, 18.0)),
-                });
-            });
-        }
 
         let char_w = ui
             .painter()
@@ -634,12 +625,27 @@ impl App {
             .x
             .max(6.0);
         let line_h = TERM_FONT_SIZE + 4.0;
-        let cols = ((area.width() - 20.0) / char_w).floor().clamp(20.0, 400.0) as u16;
-        let rows = ((area.height() - 16.0) / line_h).floor().clamp(5.0, 200.0) as u16;
+        let cols = ((area.width() - 16.0) / char_w).floor().clamp(20.0, 400.0) as u16;
+        let rows = ((area.height() - 12.0) / line_h).floor().clamp(5.0, 200.0) as u16;
+
+        if self.terminal_focus {
+            let (cursor_row, cursor_col) = self.term.screen().cursor_position();
+            let cursor = pos2(
+                area.left() + 8.0 + cursor_col as f32 * char_w,
+                area.top() + 4.0 + cursor_row as f32 * line_h,
+            );
+            ui.ctx().output_mut(|output| {
+                output.ime = Some(egui::output::IMEOutput {
+                    rect: Rect::from_min_size(cursor, vec2(char_w, line_h)),
+                    cursor_rect: Rect::from_min_size(cursor, vec2(1.0, line_h)),
+                });
+            });
+        }
         let size = (cols, rows);
         if size != self.last_term_size {
             self.last_term_size = size;
             self.term.set_size(rows, cols);
+            self.term.set_scrollback(0);
             self.term_scrollback = 0;
             if self.ssh_connected {
                 self.send_terminal_resize(cols, rows);
@@ -659,30 +665,16 @@ impl App {
             }
         }
 
-        let grid_rect = Rect::from_min_size(
-            pos2(area.left(), area.top()),
-            vec2(
-                area.width(),
-                (rows as f32 * line_h + 12.0).min(area.height()),
-            ),
-        );
-        egui::Frame::new()
-            .fill(TERM_BG)
-            .inner_margin(egui::Margin::symmetric(6, 4))
-            .show(ui, |ui| {
-                self.draw_terminal_grid(ui, grid_rect, char_w, line_h, cols, rows);
-            });
+        self.draw_terminal_grid(ui, area, char_w, line_h, cols, rows);
 
         ui.horizontal(|ui| {
             ui.small(
-                RichText::new(
-                    "完整远端终端 · Tab/方向键/Ctrl 组合键直接发送 · Ctrl+Shift+C 复制 · Ctrl+Shift+V 粘贴 · 滚轮回看",
-                )
-                .color(Color32::from_gray(110)),
+                RichText::new("Tab/方向键/Ctrl 直达远端 · Ctrl+Shift+C/V 复制粘贴 · 滚轮回看")
+                    .color(Color32::from_gray(110)),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let hint = if self.ssh_connected {
-                    format!("已连接  {cols}×{rows}  xterm-256color")
+                    format!("{cols}×{rows} · xterm-256color")
                 } else {
                     "未连接".into()
                 };
@@ -727,7 +719,8 @@ impl App {
     ) {
         let (rect, _) = ui.allocate_exact_size(grid_rect.size(), Sense::hover());
         let painter = ui.painter().with_clip_rect(rect);
-        let origin = pos2(rect.left() + 2.0, rect.top() + 2.0);
+        painter.rect_filled(rect, 0.0, TERM_BG);
+        let origin = pos2(rect.left() + 8.0, rect.top() + 4.0);
         let font = FontId::monospace(TERM_FONT_SIZE);
         let screen = self.term.screen();
         let (cursor_row, cursor_col) = screen.cursor_position();
