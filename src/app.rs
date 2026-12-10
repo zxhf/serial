@@ -27,7 +27,7 @@ enum Tab {
     Ssh,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalKind {
     Ssh,
     Serial,
@@ -808,7 +808,7 @@ impl App {
         }
         if self.focus_terminal > 0 {
             ui.memory_mut(|m| m.request_focus(term_id));
-            self.focus_terminal -= 1;
+            self.focus_terminal = self.focus_terminal.saturating_sub(1);
         }
 
         // While connected the terminal owns editing/navigation keys; egui
