@@ -27,6 +27,12 @@ enum Tab {
     Ssh,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalKind {
+    Ssh,
+    Serial,
+}
+
 pub struct App {
     tab: Tab,
     settings: Settings,
@@ -43,13 +49,17 @@ pub struct App {
     rx_hex: String,
     send_text: String,
 
-    // SSH
+    // SSH / 串口终端
+    terminal_kind: TerminalKind,
+    terminal_serial_handle: Option<SerialHandle>,
+    terminal_serial_tx: Sender<SerialEvent>,
+    terminal_serial_rx: Receiver<SerialEvent>,
     ssh_password: String,
     ssh_handle: Option<SshHandle>,
     ssh_tx: Sender<SshEvent>,
     ssh_rx: Receiver<SshEvent>,
-    ssh_status: String,
-    ssh_connected: bool,
+    connection_status: String,
+    terminal_connected: bool,
     term: vt100::Parser,
     terminal_focus: bool,
     focus_terminal: u8,
@@ -82,6 +92,7 @@ impl App {
         let settings = config::load();
         let (serial_tx, serial_rx) = channel();
         let (ssh_tx, ssh_rx) = channel();
+        let (terminal_serial_tx, terminal_serial_rx) = channel();
         let local_dir = std::env::current_dir()
             .unwrap_or_else(|_| ".".into())
             .join("downloads")
@@ -100,12 +111,16 @@ impl App {
             rx_text: String::new(),
             rx_hex: String::new(),
             send_text: String::new(),
+            terminal_kind: TerminalKind::Ssh,
+            terminal_serial_handle: None,
+            terminal_serial_tx,
+            terminal_serial_rx,
             ssh_password: "root".into(),
             ssh_handle: None,
             ssh_tx,
             ssh_rx,
-            ssh_status: "未连接".into(),
-            ssh_connected: false,
+            connection_status: "未连接".into(),
+            terminal_connected: false,
             term: vt100::Parser::new(TERM_ROWS, TERM_COLS, TERM_SCROLLBACK),
             terminal_focus: false,
             focus_terminal: 0,
@@ -180,12 +195,39 @@ impl App {
         }
     }
 
+    fn poll_terminal_serial(&mut self) {
+        if self.terminal_kind != TerminalKind::Serial {
+            return;
+        }
+        while let Ok(event) = self.terminal_serial_rx.try_recv() {
+            match event {
+                SerialEvent::Data(bytes) => {
+                    self.term.process(&bytes);
+                    self.term_scrollback = self.term.screen().scrollback();
+                }
+                SerialEvent::Error(msg) => {
+                    self.terminal_serial_handle = None;
+                    self.terminal_connected = false;
+                    self.connection_status = msg;
+                }
+                SerialEvent::Closed => {
+                    self.terminal_serial_handle = None;
+                    self.terminal_connected = false;
+                    self.connection_status = "串口已断开".into();
+                }
+            }
+        }
+    }
+
     fn poll_ssh(&mut self) {
+        if self.terminal_kind != TerminalKind::Ssh {
+            return;
+        }
         while let Ok(event) = self.ssh_rx.try_recv() {
             match event {
                 SshEvent::Status(msg) => {
                     if msg == "已连接" {
-                        self.ssh_connected = true;
+                        self.terminal_connected = true;
                         self.focus_terminal = 3;
                         self.reset_terminal();
                         self.request_list(".".into());
@@ -195,13 +237,13 @@ impl App {
                         );
                     } else if msg == "已断开" || msg == "连接已关闭" || msg.starts_with("连接失败")
                     {
-                        self.ssh_connected = false;
+                        self.terminal_connected = false;
                         self.ssh_handle = None;
                         self.sftp_busy = None;
                         self.sftp_progress = None;
                         self.sftp_entries.clear();
                     }
-                    self.ssh_status = msg;
+                    self.connection_status = msg;
                 }
                 SshEvent::Output(bytes) => {
                     self.term.process(&bytes);
@@ -209,7 +251,7 @@ impl App {
                 }
                 SshEvent::Sftp(event) => self.handle_sftp_event(event),
                 SshEvent::Disconnected => {
-                    self.ssh_connected = false;
+                    self.terminal_connected = false;
                     self.ssh_handle = None;
                     self.sftp_busy = None;
                     self.sftp_progress = None;
@@ -501,90 +543,255 @@ impl App {
         );
     }
 
-    // ---------------- SSH ----------------
+    // ---------------- SSH / 串口终端 ----------------
 
     fn ssh_connect(&mut self) {
-        if self.ssh_connected || self.ssh_handle.is_some() {
+        if self.terminal_connected || self.ssh_handle.is_some() {
             return;
         }
         if self.settings.ssh.host.trim().is_empty() {
-            self.ssh_status = "请填写主机地址".into();
+            self.connection_status = "请填写主机地址".into();
             return;
         }
         if self.settings.ssh.username.trim().is_empty() {
-            self.ssh_status = "请填写用户名".into();
+            self.connection_status = "请填写用户名".into();
             return;
         }
         self.reset_terminal();
-        self.ssh_status = "正在连接…".into();
+        self.connection_status = "正在连接…".into();
         let config = SshConfig {
             host: self.settings.ssh.host.trim().to_string(),
             port: self.settings.ssh.port,
             username: self.settings.ssh.username.trim().to_string(),
             password: self.ssh_password.clone(),
         };
+        let (tx, rx) = channel();
+        self.ssh_tx = tx;
+        self.ssh_rx = rx;
         self.ssh_handle = Some(ssh::spawn(config, self.ssh_tx.clone()));
     }
 
-    fn ssh_disconnect(&mut self) {
-        if let Some(handle) = &self.ssh_handle {
-            handle.send(SshCommand::Disconnect);
+    fn terminal_serial_connect(&mut self) {
+        if self.terminal_connected || self.terminal_serial_handle.is_some() {
+            return;
         }
-        self.ssh_handle = None;
-        self.ssh_connected = false;
-        self.ssh_status = "已断开".into();
+        let port = self.settings.serial.port.trim().to_string();
+        if port.is_empty() {
+            self.connection_status = "请选择串口".into();
+            return;
+        }
+        self.ports = serial::list_ports();
+        let (tx, rx) = channel();
+        self.terminal_serial_tx = tx;
+        self.terminal_serial_rx = rx;
+        let parity = serial::ParityMode::from_label(&self.settings.serial.parity);
+        match serial::open(
+            &port,
+            self.settings.serial.baud,
+            self.settings.serial.data_bits,
+            parity,
+            self.settings.serial.stop_bits,
+            self.terminal_serial_tx.clone(),
+        ) {
+            Ok(handle) => {
+                self.terminal_serial_handle = Some(handle);
+                self.terminal_connected = true;
+                self.focus_terminal = 3;
+                self.reset_terminal();
+                self.connection_status = format!(
+                    "{} @ {} {}{}{} 已打开",
+                    port,
+                    self.settings.serial.baud,
+                    self.settings.serial.data_bits,
+                    self.settings.serial.parity.chars().next().unwrap_or('N'),
+                    self.settings.serial.stop_bits
+                );
+            }
+            Err(error) => {
+                self.terminal_connected = false;
+                self.terminal_serial_handle = None;
+                self.connection_status = error;
+            }
+        }
     }
 
-    fn ssh_send_raw(&self, data: Vec<u8>) {
-        if let Some(handle) = &self.ssh_handle {
-            handle.send(SshCommand::Write(data));
+    fn terminal_connect(&mut self) {
+        match self.terminal_kind {
+            TerminalKind::Ssh => self.ssh_connect(),
+            TerminalKind::Serial => self.terminal_serial_connect(),
         }
     }
 
-    fn ssh_connection_bar(&mut self, ui: &mut egui::Ui) {
+    fn terminal_disconnect(&mut self) {
+        match self.terminal_kind {
+            TerminalKind::Ssh => {
+                if let Some(handle) = &self.ssh_handle {
+                    handle.send(SshCommand::Disconnect);
+                }
+                self.ssh_handle = None;
+                self.sftp_busy = None;
+                self.sftp_progress = None;
+            }
+            TerminalKind::Serial => {
+                if let Some(handle) = &self.terminal_serial_handle {
+                    handle.send(SerialCommand::Close);
+                }
+                self.terminal_serial_handle = None;
+            }
+        }
+        self.terminal_connected = false;
+        self.connection_status = "已断开".into();
+    }
+
+    fn terminal_send_raw(&self, data: Vec<u8>) {
+        match self.terminal_kind {
+            TerminalKind::Ssh => {
+                if let Some(handle) = &self.ssh_handle {
+                    handle.send(SshCommand::Write(data));
+                }
+            }
+            TerminalKind::Serial => {
+                if let Some(handle) = &self.terminal_serial_handle {
+                    handle.send(SerialCommand::Write(data));
+                }
+            }
+        }
+    }
+
+    fn terminal_connection_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label("主机");
-            ui.add_enabled_ui(!self.ssh_connected, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings.ssh.host)
-                        .desired_width(130.0)
-                        .hint_text("192.168.0.100"),
-                );
-                ui.label("端口");
-                ui.add(
-                    egui::DragValue::new(&mut self.settings.ssh.port)
-                        .range(1..=65535)
-                        .speed(1.0),
-                );
-                ui.label("用户");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings.ssh.username).desired_width(80.0),
-                );
-                ui.label("密码");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.ssh_password)
-                        .password(true)
-                        .desired_width(80.0),
-                );
+            let mode_locked = self.terminal_connected
+                || self.ssh_handle.is_some()
+                || self.terminal_serial_handle.is_some();
+            ui.add_enabled_ui(!mode_locked, |ui| {
+                ui.selectable_value(&mut self.terminal_kind, TerminalKind::Ssh, "SSH");
+                ui.selectable_value(&mut self.terminal_kind, TerminalKind::Serial, "串口");
             });
-            if self.ssh_connected {
-                if ui.button("断开").clicked() {
-                    self.ssh_disconnect();
-                }
-            } else if ui.button("连接").clicked() {
-                self.ssh_connect();
-            }
             ui.separator();
-            ui.checkbox(&mut self.settings.ssh.show_sftp, "文件管理器");
-            let color = if self.ssh_connected {
+            ui.add_enabled_ui(!self.terminal_connected, |ui| match self.terminal_kind {
+                TerminalKind::Ssh => {
+                    ui.label("主机");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.ssh.host)
+                            .desired_width(120.0)
+                            .hint_text("192.168.0.100"),
+                    );
+                    ui.label("端口");
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.ssh.port)
+                            .range(1..=65535)
+                            .speed(1.0),
+                    );
+                    ui.label("用户");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.ssh.username)
+                            .desired_width(70.0),
+                    );
+                    ui.label("密码");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ssh_password)
+                            .password(true)
+                            .desired_width(70.0),
+                    );
+                }
+                TerminalKind::Serial => {
+                    ui.label("串口");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.serial.port)
+                            .desired_width(130.0)
+                            .hint_text("/dev/ttyUSB0"),
+                    );
+                    if ui.button("↻").on_hover_text("刷新串口列表").clicked() {
+                        self.ports = serial::list_ports();
+                    }
+                    if !self.ports.is_empty() {
+                        egui::ComboBox::from_id_salt("terminal_serial_port_pick")
+                            .selected_text("选择")
+                            .width(62.0)
+                            .show_ui(ui, |ui| {
+                                for port in self.ports.clone() {
+                                    ui.selectable_value(
+                                        &mut self.settings.serial.port,
+                                        port.clone(),
+                                        port,
+                                    );
+                                }
+                            });
+                    }
+                    ui.label("波特率");
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.serial.baud)
+                            .range(300..=4_000_000)
+                            .speed(100.0),
+                    );
+                    ui.label("数据位");
+                    egui::ComboBox::from_id_salt("terminal_serial_bits")
+                        .selected_text(self.settings.serial.data_bits.to_string())
+                        .show_ui(ui, |ui| {
+                            for bits in [5u8, 6, 7, 8] {
+                                ui.selectable_value(
+                                    &mut self.settings.serial.data_bits,
+                                    bits,
+                                    bits.to_string(),
+                                );
+                            }
+                        });
+                    ui.label("校验");
+                    egui::ComboBox::from_id_salt("terminal_serial_parity")
+                        .selected_text(self.settings.serial.parity.clone())
+                        .show_ui(ui, |ui| {
+                            for value in ["None", "Odd", "Even"] {
+                                ui.selectable_value(
+                                    &mut self.settings.serial.parity,
+                                    value.to_string(),
+                                    value,
+                                );
+                            }
+                        });
+                    ui.label("停止位");
+                    egui::ComboBox::from_id_salt("terminal_serial_stop")
+                        .selected_text(self.settings.serial.stop_bits.to_string())
+                        .show_ui(ui, |ui| {
+                            for value in [1u8, 2] {
+                                ui.selectable_value(
+                                    &mut self.settings.serial.stop_bits,
+                                    value,
+                                    value.to_string(),
+                                );
+                            }
+                        });
+                }
+            });
+            if self.terminal_connected {
+                if ui.button("断开").clicked() {
+                    self.terminal_disconnect();
+                }
+            } else if ui
+                .button(if self.terminal_kind == TerminalKind::Ssh {
+                    "连接"
+                } else {
+                    "打开串口"
+                })
+                .clicked()
+            {
+                self.terminal_connect();
+            }
+            if self.terminal_kind == TerminalKind::Ssh {
+                ui.separator();
+                ui.checkbox(&mut self.settings.ssh.show_sftp, "文件管理器");
+            }
+            let color = if self.terminal_connected {
                 Color32::from_rgb(120, 200, 120)
-            } else if self.ssh_status.contains("失败") || self.ssh_status.contains("超时") {
+            } else if self.connection_status.contains("失败")
+                || self.connection_status.contains("超时")
+                || self.connection_status.contains("打开")
+            {
                 Color32::from_rgb(230, 120, 120)
             } else {
                 Color32::from_gray(160)
             };
-            ui.colored_label(color, &self.ssh_status);
+            ui.colored_label(color, &self.connection_status);
         });
         ui.add_space(3.0);
     }
@@ -606,7 +813,7 @@ impl App {
 
         // While connected the terminal owns editing/navigation keys; egui
         // must not turn Tab, arrows or Escape into focus changes.
-        let focus_filter = if self.ssh_connected {
+        let focus_filter = if self.terminal_connected {
             TERM_EVENT_FILTER
         } else {
             egui::EventFilter::default()
@@ -647,7 +854,7 @@ impl App {
             self.term.set_size(rows, cols);
             self.term.set_scrollback(0);
             self.term_scrollback = 0;
-            if self.ssh_connected {
+            if self.terminal_connected && self.terminal_kind == TerminalKind::Ssh {
                 self.send_terminal_resize(cols, rows);
             }
         }
@@ -673,12 +880,14 @@ impl App {
                     .color(Color32::from_gray(110)),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let hint = if self.ssh_connected {
+                let hint = if self.terminal_connected && self.terminal_kind == TerminalKind::Ssh {
                     format!("{cols}×{rows} · xterm-256color")
+                } else if self.terminal_connected {
+                    format!("{} baud · {cols}×{rows}", self.settings.serial.baud)
                 } else {
                     "未连接".into()
                 };
-                let color = if self.ssh_connected {
+                let color = if self.terminal_connected {
                     Color32::from_rgb(120, 200, 120)
                 } else {
                     Color32::from_gray(140)
@@ -724,7 +933,7 @@ impl App {
         let font = FontId::monospace(TERM_FONT_SIZE);
         let screen = self.term.screen();
         let (cursor_row, cursor_col) = screen.cursor_position();
-        let cursor_visible = self.ssh_connected
+        let cursor_visible = self.terminal_connected
             && self.term_scrollback == 0
             && !screen.hide_cursor()
             && cursor_row < rows
@@ -803,7 +1012,7 @@ impl App {
         modifiers: egui::Modifiers,
         events: &mut Vec<egui::Event>,
     ) {
-        if !self.ssh_connected {
+        if !self.terminal_connected {
             return;
         }
         let application_cursor = self.term.screen().application_cursor();
@@ -814,13 +1023,13 @@ impl App {
                     // Alt+letter is emitted both as text and as a key event. Let
                     // the key mapper produce the ESC prefix exactly once.
                     if !text.is_empty() && !modifiers.alt && !modifiers.ctrl && !modifiers.command {
-                        self.ssh_send_raw(text.into_bytes());
+                        self.terminal_send_raw(text.into_bytes());
                         self.reset_scrollback();
                     }
                 }
                 egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
                     if !text.is_empty() {
-                        self.ssh_send_raw(text.into_bytes());
+                        self.terminal_send_raw(text.into_bytes());
                         self.reset_scrollback();
                     }
                 }
@@ -832,7 +1041,7 @@ impl App {
                     } else {
                         // Ctrl+V must remain a terminal control key;
                         // Ctrl+Shift+V is the paste shortcut on Linux.
-                        self.ssh_send_raw(vec![22]);
+                        self.terminal_send_raw(vec![22]);
                     }
                 }
                 egui::Event::Copy => {
@@ -840,12 +1049,12 @@ impl App {
                     if native_copy {
                         self.copy_screen(ctx);
                     } else {
-                        self.ssh_send_raw(vec![3]);
+                        self.terminal_send_raw(vec![3]);
                         self.reset_scrollback();
                     }
                 }
                 egui::Event::Cut => {
-                    self.ssh_send_raw(vec![24]);
+                    self.terminal_send_raw(vec![24]);
                     self.reset_scrollback();
                 }
                 egui::Event::Key {
@@ -867,7 +1076,7 @@ impl App {
                         let rows = self.last_term_size.1.max(1) as usize / 2;
                         self.scroll_terminal(rows, key == Key::PageUp);
                     } else if let Some(bytes) = key_sequence(key, modifiers, application_cursor) {
-                        self.ssh_send_raw(bytes);
+                        self.terminal_send_raw(bytes);
                         self.reset_scrollback();
                     }
                 }
@@ -916,9 +1125,9 @@ impl App {
             let mut bytes = b"\x1b[200~".to_vec();
             bytes.extend_from_slice(text.as_bytes());
             bytes.extend_from_slice(b"\x1b[201~");
-            self.ssh_send_raw(bytes);
+            self.terminal_send_raw(bytes);
         } else {
-            self.ssh_send_raw(text.into_bytes());
+            self.terminal_send_raw(text.into_bytes());
         }
     }
 
@@ -963,7 +1172,7 @@ impl App {
     }
 
     fn request_list(&mut self, path: String) {
-        if !self.ssh_connected {
+        if !self.terminal_connected {
             self.sftp_error = Some("请先连接 SSH".into());
             return;
         }
@@ -1230,13 +1439,14 @@ impl App {
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         let terminal_focused = ctx.memory(|m| m.has_focus(Id::new("ssh_terminal_area")));
-        if self.tab == Tab::Ssh && terminal_focused && self.ssh_connected {
+        if self.tab == Tab::Ssh && terminal_focused && self.terminal_connected {
             self.capture_terminal_input(ctx, raw_input.modifiers, &mut raw_input.events);
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_serial();
+        self.poll_terminal_serial();
         self.poll_ssh();
 
         if self.last_save.elapsed() > Duration::from_secs(5) {
@@ -1255,7 +1465,7 @@ impl eframe::App for App {
                     self.tab = Tab::Serial;
                 }
                 if ui
-                    .selectable_label(self.tab == Tab::Ssh, "SSH 终端")
+                    .selectable_label(self.tab == Tab::Ssh, "SSH/串口")
                     .clicked()
                 {
                     self.tab = Tab::Ssh;
@@ -1281,8 +1491,8 @@ impl eframe::App for App {
             }
             Tab::Ssh => {
                 egui::TopBottomPanel::top("ssh_connection")
-                    .show(ctx, |ui| self.ssh_connection_bar(ui));
-                if self.settings.ssh.show_sftp {
+                    .show(ctx, |ui| self.terminal_connection_bar(ui));
+                if self.terminal_kind == TerminalKind::Ssh && self.settings.ssh.show_sftp {
                     egui::SidePanel::right("ssh_files")
                         .resizable(true)
                         .default_width(self.settings.ssh.sftp_width)
