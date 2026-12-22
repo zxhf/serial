@@ -52,9 +52,40 @@ impl SerialHandle {
 
 pub fn list_ports() -> Vec<String> {
     match serialport::available_ports() {
-        Ok(ports) => ports.into_iter().map(|p| p.port_name).collect(),
+        Ok(ports) => ports
+            .into_iter()
+            .filter(|port| port_is_present(&port.port_name))
+            .map(|port| port.port_name)
+            .collect(),
         Err(_) => Vec::new(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn port_is_present(port_name: &str) -> bool {
+    let name = std::path::Path::new(port_name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(port_name);
+    let uart_type = std::fs::read_to_string(format!("/sys/class/tty/{name}/type")).ok();
+    port_type_is_present(name, uart_type.as_deref())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn port_is_present(_port_name: &str) -> bool {
+    true
+}
+
+fn port_type_is_present(name: &str, uart_type: Option<&str>) -> bool {
+    let is_legacy_uart = name
+        .strip_prefix("ttyS")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit()));
+    if !is_legacy_uart {
+        return true;
+    }
+
+    // Linux 会为不存在的 8250 UART 保留 ttyS 设备节点，type=0 即 PORT_UNKNOWN。
+    uart_type.is_some_and(|value| value.trim() != "0")
 }
 
 pub fn open(
@@ -191,5 +222,16 @@ mod tests {
     #[test]
     fn hex_formatting() {
         assert_eq!(to_hex(&[0, 15, 255]), "00 0F FF");
+    }
+
+    #[test]
+    fn filters_unknown_legacy_uarts_only() {
+        assert!(!port_type_is_present("ttyS0", Some("0\n")));
+        assert!(!port_type_is_present("ttyS31", None));
+        assert!(port_type_is_present("ttyS0", Some("4\n")));
+        assert!(port_type_is_present("ttyUSB0", None));
+        assert!(port_type_is_present("ttyACM0", None));
+        assert!(port_type_is_present("ttyAMA0", None));
+        assert!(port_type_is_present("ttySAC0", None));
     }
 }
